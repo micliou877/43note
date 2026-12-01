@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/11/27 19:04";
+const BUILD_TIME = "2026/12/01 13:45";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -640,9 +640,72 @@ function rotateImageData(src, deg) {
 
 const BODY_TAG_WHITELIST = /<(br|p|div|b|i|u|s|span|ul|ol|li|strong|em|blockquote|img|mark)\b/i;
 
+function isSearchJumpMark(el) {
+  if (!el || el.nodeType !== 1 || el.tagName !== 'MARK') return false;
+  if (el.classList?.contains('search-jump-highlight')) return true;
+  const bg = (el.style?.backgroundColor || el.style?.background || '').replace(/\s+/g, '').toLowerCase();
+  return bg === '#ef4444' || bg === 'rgb(239,68,68)';
+}
+
+// 移除搜尋跳轉用的暫時紅色高亮 <mark class="search-jump-highlight">（純字串版，用於載入／儲存／匯出防呆）
+function stripSearchJumpHighlightsHtml(html) {
+  if (!html || !/<mark\b/i.test(html)) return html;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  let changed = false;
+  tmp.querySelectorAll('mark').forEach(m => {
+    if (!isSearchJumpMark(m)) return;
+    const p = m.parentNode;
+    if (!p) return;
+    while (m.firstChild) p.insertBefore(m.firstChild, m);
+    p.removeChild(m);
+    changed = true;
+  });
+  return changed ? tmp.innerHTML : html;
+}
+
+// 移除編輯區 DOM 裡所有搜尋跳轉紅色高亮，同時精確保留游標／選取位置
+function unwrapSearchJumpHighlightsInDom(root) {
+  if (!root) return false;
+  const marks = Array.from(root.querySelectorAll('mark')).filter(isSearchJumpMark);
+  if (!marks.length) return false;
+  const sel = window.getSelection();
+  let saved = null;
+  if (sel && sel.rangeCount > 0) {
+    const r = sel.getRangeAt(0);
+    if (root.contains(r.startContainer) && root.contains(r.endContainer)) {
+      saved = { sc: r.startContainer, so: r.startOffset, ec: r.endContainer, eo: r.endOffset };
+    }
+  }
+  marks.forEach(m => {
+    const parent = m.parentNode;
+    if (!parent) return;
+    const markIdx = Array.prototype.indexOf.call(parent.childNodes, m);
+    const childCount = m.childNodes.length;
+    if (saved) {
+      if (saved.sc === m) { saved.sc = parent; saved.so = markIdx + saved.so; }
+      else if (saved.sc === parent && saved.so > markIdx) { saved.so += childCount - 1; }
+      if (saved.ec === m) { saved.ec = parent; saved.eo = markIdx + saved.eo; }
+      else if (saved.ec === parent && saved.eo > markIdx) { saved.eo += childCount - 1; }
+    }
+    while (m.firstChild) parent.insertBefore(m.firstChild, m);
+    parent.removeChild(m);
+  });
+  if (saved && sel) {
+    try {
+      const r = document.createRange();
+      r.setStart(saved.sc, saved.so);
+      r.setEnd(saved.ec, saved.eo);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    } catch {}
+  }
+  return true;
+}
+
 function toBodyHtml(body) {
   if (!body) return '';
-  if (BODY_TAG_WHITELIST.test(body)) return body;
+  if (BODY_TAG_WHITELIST.test(body)) return stripSearchJumpHighlightsHtml(body);
   // 舊版判斷「這段是不是已經是 HTML」的標籤清單漏了 <img>：筆記如果只有一張圖、
   // 沒有其他 br/div 包著（例如貼上圖片就是內容的第一個東西），整段會被誤判成純文字
   // 整個跳脫，畫面上就會看到 &lt;img data-inline=...&gt; 這種亂碼。之後每次編輯存檔
@@ -652,7 +715,7 @@ function toBodyHtml(body) {
     const next = decoded.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
     if (next === decoded) break;
     decoded = next;
-    if (BODY_TAG_WHITELIST.test(decoded)) return decoded;
+    if (BODY_TAG_WHITELIST.test(decoded)) return stripSearchJumpHighlightsHtml(decoded);
   }
   return body
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -2880,18 +2943,14 @@ function App() {
     }
   }, [activeNote?.id]);
 
-  // 從搜尋結果點筆記：跳到關鍵字出現的位置並用紅色暫時高亮，像瀏覽器 Ctrl+F
+  // 從搜尋結果點筆記：跳到關鍵字出現的位置並用紅色暫時高亮，像瀏覽器 Ctrl+F；
+  // 開始編輯筆記（打字／貼上／剪下／排版／改標題）時會立刻移除，且絕不會寫入資料庫。
   useEffect(() => {
     if (!searchJumpRequest) return;
     const body = bodyRef.current;
     if (!body || searchJumpRequest.noteId !== activeNote?.id) return;
     setSearchJumpRequest(null);
-    body.querySelectorAll('mark.search-jump-highlight').forEach(m => {
-      const parent = m.parentNode; if (!parent) return;
-      while (m.firstChild) parent.insertBefore(m.firstChild, m);
-      parent.removeChild(m);
-      parent.normalize();
-    });
+    unwrapSearchJumpHighlightsInDom(body);
     const q = searchJumpRequest.query;
     if (!q) return;
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
@@ -2912,13 +2971,6 @@ function App() {
     mark.style.padding = '0 1px';
     try { range.surroundContents(mark); } catch (e) { return; }
     mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    const timer = setTimeout(() => {
-      const parent = mark.parentNode; if (!parent) return;
-      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-      parent.removeChild(mark);
-      parent.normalize();
-    }, 2500);
-    return () => clearTimeout(timer);
   }, [searchJumpRequest, activeNote?.id]);
 
   // 訂閱目前筆記的圖片 subcollection
@@ -3279,8 +3331,11 @@ function App() {
   };
   
   const updateNoteFields = (patch) => {
+    const cleanPatch = ('body' in patch && typeof patch.body === 'string')
+      ? { ...patch, body: stripSearchJumpHighlightsHtml(patch.body) }
+      : patch;
     lastLocalEdit.current = Date.now();
-    setActiveNote(cur => ({ ...cur, ...patch }));
+    setActiveNote(cur => ({ ...cur, ...cleanPatch }));
     isDirty.current = true;
     setSaveStatus('unsaved');
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
@@ -3296,7 +3351,7 @@ function App() {
     try {
       await updateDoc(doc(db, `users/${user.uid}/notes/${note.id}`), {
         title: note.title || '',
-        body: note.body || '',
+        body: stripSearchJumpHighlightsHtml(note.body || ''),
         updated: serverTimestamp()
       });
       setSaveStatus('saved');
@@ -3426,7 +3481,7 @@ function App() {
         `width:${CONTENT_W_PX}px;min-height:${MIN_BODY_H_PX}px;position:relative;z-index:0;isolation:isolate;` +
         `overflow:visible;border:none;border-radius:0;padding:0;margin:0;background:transparent;` +
         `color:#1f2937;font-size:15px;line-height:1.75;box-shadow:none;box-sizing:border-box;`;
-      cloneBody.innerHTML = bodyRef.current ? bodyRef.current.innerHTML : toBodyHtml(activeNote.body || '');
+      cloneBody.innerHTML = stripSearchJumpHighlightsHtml(bodyRef.current ? bodyRef.current.innerHTML : toBodyHtml(activeNote.body || ''));
 
       // 修正 html2canvas 對「行內元素（如帶螢光背景的 <span>）裡面包著區塊元素（<div>/<p>/<ul>/<img>）」的渲染 bug：
       // 真實瀏覽器不會把外層 <span> 的背景色塗在裡面的 <div> 上，但 html2canvas 會把整個區塊塗成一大片實心螢光色塊蓋住文字。
@@ -4383,9 +4438,10 @@ function App() {
   // 否則會產生 <span><div>…</div><div>…</div></span> 這種不合法巢狀，導致格式套用失效。
   // 因此跨行時改成逐行各自處理。
   const applyInlineRangeOp = (perRangeFn) => {
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { bodyRef.current?.focus(); return; }
     const body = bodyRef.current;
+    unwrapSearchJumpHighlightsInDom(body);
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { body?.focus(); return; }
     const range = sel.getRangeAt(0);
     if (!body?.contains(range.commonAncestorContainer)) { body?.focus(); return; }
     const now = Date.now();
@@ -4434,21 +4490,222 @@ function App() {
     updateNoteFields({ body: body?.innerHTML || '' });
     body?.focus();
   };
+  const BLOCK_LINE_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'BLOCKQUOTE', 'TABLE', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+  const isProtectedHighlightEl = (el) => (
+    !el || el.nodeType !== 1 ||
+    el.contentEditable === 'false' ||
+    el.classList?.contains('note-tag') ||
+    el.classList?.contains('page-break') ||
+    el.classList?.contains('print-stop') ||
+    el.classList?.contains('li-toggle-mark') ||
+    el.classList?.contains('search-jump-highlight')
+  );
+  const hasUserBgColor = (el, root) => (
+    el && el.nodeType === 1 && el !== root && !isProtectedHighlightEl(el) &&
+    Boolean(el.style?.backgroundColor)
+  );
+  // 若選取範圍 r 的起點或終點位於「帶有螢光背景色的行內元素（如 <span style="background-color:...">）」內部，
+  // 在起點與終點將該行內祖先拆開，並把 r 擴展到完整包住中間那一段，
+  // 這樣 extractContents() 才能真正取出／改色／移除螢光背景，不會只抽到裡面文字又放回原本的螢光 span。
+  const splitInlineBgAncestors = (r, body) => {
+    const findTopInlineBg = (node) => {
+      let cur = node.nodeType === Node.TEXT_NODE ? node.parentNode : node;
+      let top = null;
+      while (cur && cur !== body) {
+        if (BLOCK_LINE_TAGS.has(cur.tagName)) break;
+        if (hasUserBgColor(cur, body)) top = cur;
+        cur = cur.parentNode;
+      }
+      return top;
+    };
+    const isAtStartOf = (ancestor, container, offset) => {
+      const t = document.createRange();
+      t.setStart(ancestor, 0);
+      t.setEnd(container, offset);
+      return t.toString() === '' && !t.cloneContents().querySelector('img, br');
+    };
+    const isAtEndOf = (ancestor, container, offset) => {
+      const t = document.createRange();
+      t.setStart(container, offset);
+      t.setEnd(ancestor, ancestor.childNodes.length);
+      return t.toString() === '' && !t.cloneContents().querySelector('img, br');
+    };
+
+    // 先拆終點（只會動到終點之後的節點，不影響起點）
+    const endTop = findTopInlineBg(r.endContainer);
+    if (endTop && endTop.parentNode) {
+      if (isAtStartOf(endTop, r.endContainer, r.endOffset)) {
+        r.setEndBefore(endTop);
+      } else if (isAtEndOf(endTop, r.endContainer, r.endOffset)) {
+        r.setEndAfter(endTop);
+      } else {
+        const tailRange = document.createRange();
+        tailRange.setStart(r.endContainer, r.endOffset);
+        tailRange.setEnd(endTop, endTop.childNodes.length);
+        const tailFrag = tailRange.extractContents();
+        const after = endTop.cloneNode(false);
+        after.appendChild(tailFrag);
+        endTop.parentNode.insertBefore(after, endTop.nextSibling);
+        r.setEndAfter(endTop);
+      }
+    }
+
+    // 再拆起點
+    const startTop = findTopInlineBg(r.startContainer);
+    if (startTop && startTop.parentNode) {
+      if (isAtStartOf(startTop, r.startContainer, r.startOffset)) {
+        r.setStartBefore(startTop);
+      } else if (isAtEndOf(startTop, r.startContainer, r.startOffset)) {
+        r.setStartAfter(startTop);
+      } else {
+        const parent = startTop.parentNode;
+        const startTopIdx = Array.prototype.indexOf.call(parent.childNodes, startTop);
+        const endWasRightAfterStartTop = (r.endContainer === parent && r.endOffset === startTopIdx + 1);
+        const tailRange = document.createRange();
+        tailRange.setStart(r.startContainer, r.startOffset);
+        tailRange.setEnd(startTop, startTop.childNodes.length);
+        const tailFrag = tailRange.extractContents();
+        const mid = startTop.cloneNode(false);
+        mid.appendChild(tailFrag);
+        parent.insertBefore(mid, startTop.nextSibling);
+        r.setStartBefore(mid);
+        if (endWasRightAfterStartTop) r.setEndAfter(mid);
+      }
+    }
+  };
+  const stripBgInsideFragment = (frag) => {
+    Array.from(frag.querySelectorAll('[style]')).reverse().forEach(el => {
+      if (hasUserBgColor(el, frag)) {
+        el.style.removeProperty('background-color');
+        if (!el.style.cssText.trim()) el.removeAttribute('style');
+        if (el.tagName === 'SPAN' && el.attributes.length === 0 && el.parentNode) {
+          const p = el.parentNode;
+          while (el.firstChild) p.insertBefore(el.firstChild, el);
+          p.removeChild(el);
+        }
+      }
+    });
+  };
+  // 修正螢光筆換行／清空行後自動沿用的瀏覽器行為：
+  // 1. 按 Enter 產生的新空行（或刪光整行螢光文字後的空行），Chrome 會複製外層螢光 <span> 與內部 typing style，
+  //    導致下一行繼續帶色。這裡清除空行上的螢光背景、拆掉多餘空 <span>，並重設游標 Range 清掉 typing style。
+  // 2. 按 Shift+Enter 在螢光 span 尾端插入 <br> 時，將 <br> 與游標移出 span 外，避免下一行繼續帶色。
+  const cleanHighlightCarryover = (body, inputType) => {
+    if (!body) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
+    const r = sel.getRangeAt(0);
+    if (!body.contains(r.startContainer)) return;
+
+    const isLineEmpty = (el) => {
+      if (!el || el === body) return false;
+      if (el.querySelector('img, .note-tag, .page-break, .print-stop')) return false;
+      return (el.textContent || '').replace(/\u200B/g, '') === '';
+    };
+    const stripBgInEmptyBlock = (blk) => {
+      let changed = false;
+      if (hasUserBgColor(blk, body)) {
+        blk.style.removeProperty('background-color');
+        if (!blk.style.cssText.trim()) blk.removeAttribute('style');
+        changed = true;
+      }
+      Array.from(blk.querySelectorAll('[style]')).reverse().forEach(el => {
+        if (hasUserBgColor(el, body)) {
+          el.style.removeProperty('background-color');
+          if (!el.style.cssText.trim()) el.removeAttribute('style');
+          if (el.tagName === 'SPAN' && el.attributes.length === 0 && el.parentNode) {
+            const p = el.parentNode;
+            while (el.firstChild) p.insertBefore(el.firstChild, el);
+            p.removeChild(el);
+          }
+          changed = true;
+        }
+      });
+      return changed;
+    };
+
+    let lineEl = r.startContainer.nodeType === Node.TEXT_NODE ? r.startContainer.parentNode : r.startContainer;
+    while (lineEl && lineEl !== body && !BLOCK_LINE_TAGS.has(lineEl.tagName)) {
+      lineEl = lineEl.parentNode;
+    }
+    if (lineEl === body) lineEl = null;
+
+    if (lineEl && isLineEmpty(lineEl)) {
+      const stripped = stripBgInEmptyBlock(lineEl);
+      const prevEl = lineEl.previousElementSibling;
+      const prevHadBg = Boolean(
+        prevEl && (
+          hasUserBgColor(prevEl, body) ||
+          Array.from(prevEl.querySelectorAll('[style]')).some(el => hasUserBgColor(el, body))
+        )
+      );
+      if (stripped || (inputType === 'insertParagraph' && prevHadBg)) {
+        if (!lineEl.querySelector('br')) lineEl.appendChild(document.createElement('br'));
+        let caretHost = lineEl;
+        while (caretHost.firstChild && caretHost.firstChild.nodeType === 1 && caretHost.firstChild.tagName !== 'BR') {
+          caretHost = caretHost.firstChild;
+        }
+        try {
+          const r2 = document.createRange();
+          r2.setStart(caretHost, 0);
+          r2.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r2);
+        } catch {}
+      }
+    }
+
+    // 若是在螢光行開頭按 Enter，上面多出來的空行也要一併清掉螢光背景
+    if (inputType === 'insertParagraph' && lineEl?.previousElementSibling && isLineEmpty(lineEl.previousElementSibling)) {
+      stripBgInEmptyBlock(lineEl.previousElementSibling);
+    }
+
+    // Shift+Enter（insertLineBreak）：若游標在螢光 inline span 尾端的 <br> 後方，把 <br> 與游標移出 span 外
+    if (inputType === 'insertLineBreak') {
+      let cur = r.startContainer.nodeType === Node.TEXT_NODE ? r.startContainer.parentNode : r.startContainer;
+      let topBg = null;
+      while (cur && cur !== body && !BLOCK_LINE_TAGS.has(cur.tagName)) {
+        if (hasUserBgColor(cur, body)) topBg = cur;
+        cur = cur.parentNode;
+      }
+      if (topBg && topBg.parentNode) {
+        const tail = document.createRange();
+        tail.setStart(r.startContainer, r.startOffset);
+        tail.setEnd(topBg, topBg.childNodes.length);
+        if (tail.toString() === '' && !tail.cloneContents().querySelector('img')) {
+          const tailFrag = tail.extractContents();
+          const movedBrs = document.createDocumentFragment();
+          if (topBg.lastChild && topBg.lastChild.nodeType === 1 && topBg.lastChild.tagName === 'BR') {
+            movedBrs.appendChild(topBg.lastChild);
+          }
+          const firstBr = movedBrs.firstChild;
+          movedBrs.appendChild(tailFrag);
+          if (!movedBrs.querySelector('br')) movedBrs.appendChild(document.createElement('br'));
+          const anchorBr = firstBr || movedBrs.firstChild;
+          topBg.parentNode.insertBefore(movedBrs, topBg.nextSibling);
+          try {
+            const r2 = document.createRange();
+            r2.setStartAfter(anchorBr);
+            r2.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r2);
+          } catch {}
+        }
+      }
+    }
+  };
   const applyHighlight = (color) => {
     applyInlineRangeOp((r) => {
+      if (r.collapsed) return null;
+      const body = bodyRef.current;
+      splitInlineBgAncestors(r, body);
       if (r.collapsed) return null;
       // extractContents + span：直接包住選取內容為行內 <span>，
       // 完全避開 execCommand('hiliteColor') 把背景色套到整個 block 的瀏覽器 bug
       const frag = r.extractContents();
-      // 選取範圍內若已有舊的螢光色（例如先前上過紅色），先清掉舊的
-      // background-color，否則巢狀在裡面的舊 <span> 仍會蓋掉外層新顏色，
-      // 導致「改色」看起來像沒反應，只有先清除格式才能換色。
-      frag.querySelectorAll('[style]').forEach(el => {
-        if (el.style.backgroundColor) {
-          el.style.removeProperty('background-color');
-          if (!el.style.cssText.trim()) el.removeAttribute('style');
-        }
-      });
+      // 選取範圍內若已有舊的螢光色，先清掉舊的 background-color 並拆掉多餘空 span，
+      // 否則巢狀在裡面的舊 <span> 會蓋掉外層新顏色或讓取消標記後露出舊色。
+      stripBgInsideFragment(frag);
       const span = document.createElement('span');
       span.style.backgroundColor = color;
       span.appendChild(frag);
@@ -4457,15 +4714,69 @@ function App() {
     });
   };
   const removeHighlight = () => {
-    applyInlineRangeOp((r) => {
-      if (r.collapsed) return null;
-      const frag = r.extractContents();
-      frag.querySelectorAll('[style]').forEach(el => {
-        if (el.style.backgroundColor) {
-          el.style.removeProperty('background-color');
-          if (!el.style.cssText.trim()) el.removeAttribute('style');
+    const sel = window.getSelection();
+    const body = bodyRef.current;
+    if (!sel || sel.rangeCount === 0 || !body) { body?.focus(); return; }
+    const range = sel.getRangeAt(0);
+    if (!body.contains(range.commonAncestorContainer)) { body.focus(); return; }
+    unwrapSearchJumpHighlightsInDom(body);
+    // 沒反白選字（僅把游標停在螢光文字上）直接點「取消螢光標記」時，清除游標所在螢光區並保留游標位置
+    if (sel.isCollapsed) {
+      const targets = [];
+      let cur = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentNode : range.startContainer;
+      while (cur && cur !== body) {
+        if (hasUserBgColor(cur, body)) targets.push(cur);
+        cur = cur.parentNode;
+      }
+      if (!targets.length) { body.focus(); return; }
+      const now = Date.now();
+      if (now - bodyUndoLastPush.current > 800) {
+        bodyUndoStack.current = [...bodyUndoStack.current, activeNote.body || ''].slice(-50);
+        bodyUndoLastPush.current = now;
+        setCanBodyUndo(true);
+      }
+      const saved = { sc: range.startContainer, so: range.startOffset };
+      targets.forEach(el => {
+        el.style.removeProperty('background-color');
+        if (!el.style.cssText.trim()) el.removeAttribute('style');
+        if (el.tagName === 'SPAN' && el.attributes.length === 0 && el.parentNode) {
+          const parent = el.parentNode;
+          const idx = Array.prototype.indexOf.call(parent.childNodes, el);
+          const count = el.childNodes.length;
+          if (saved.sc === el) { saved.sc = parent; saved.so = idx + saved.so; }
+          else if (saved.sc === parent && saved.so > idx) { saved.so += count - 1; }
+          while (el.firstChild) parent.insertBefore(el.firstChild, el);
+          parent.removeChild(el);
         }
       });
+      try {
+        const r2 = document.createRange();
+        r2.setStart(saved.sc, saved.so);
+        r2.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r2);
+      } catch {}
+      updateNoteFields({ body: body.innerHTML || '' });
+      body.focus();
+      return;
+    }
+    applyInlineRangeOp((r) => {
+      if (r.collapsed) return null;
+      // 若背景色誤套在整行區塊（<div>/<p>/<li>）上，也一併清掉
+      [r.startContainer, r.endContainer].forEach(n => {
+        let cur = n.nodeType === Node.TEXT_NODE ? n.parentNode : n;
+        while (cur && cur !== body) {
+          if (BLOCK_LINE_TAGS.has(cur.tagName) && hasUserBgColor(cur, body)) {
+            cur.style.removeProperty('background-color');
+            if (!cur.style.cssText.trim()) cur.removeAttribute('style');
+          }
+          cur = cur.parentNode;
+        }
+      });
+      splitInlineBgAncestors(r, body);
+      if (r.collapsed) return null;
+      const frag = r.extractContents();
+      stripBgInsideFragment(frag);
       const lastNode = frag.lastChild;
       r.insertNode(frag);
       return lastNode;
@@ -5292,7 +5603,7 @@ function App() {
     try {
       await updateDoc(doc(db, `users/${user.uid}/notes/${note.id}`), {
         title: note.title || '',
-        body: note.body || '',
+        body: stripSearchJumpHighlightsHtml(note.body || ''),
         updated: serverTimestamp()
       });
       setSaveStatus('saved');
@@ -5309,7 +5620,7 @@ function App() {
     isDirty.current = false;
     updateDoc(doc(db, `users/${user.uid}/notes/${note.id}`), {
       title: note.title || '',
-      body: note.body || '',
+      body: stripSearchJumpHighlightsHtml(note.body || ''),
       updated: serverTimestamp()
     }).catch(() => {});
   };
@@ -6860,7 +7171,7 @@ function App() {
               // 標題列 + 狀態膠囊
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, width: '100%' } },
                 h('button', { className: 'mobile-only btn-icon', onClick: () => setMobileView('list'), style: { padding: 4 } }, h(Icon, { name: 'chevronLeft', size: 22 })),
-                h('input', { className: 'no-focus-ring', value: activeNote.title || '', onChange: (e) => updateNoteFields({ title: e.target.value }), placeholder: '無標題筆記', style: { ...S.titleInput, width: '100%', minWidth: 0 } }),
+                h('input', { className: 'no-focus-ring', value: activeNote.title || '', onChange: (e) => { unwrapSearchJumpHighlightsInDom(bodyRef.current); updateNoteFields({ title: e.target.value }); }, placeholder: '無標題筆記', style: { ...S.titleInput, width: '100%', minWidth: 0 } }),
                 !readMode && h('button', {
                   onClick: manualSaveNote,
                   title: '點擊立即儲存 (Ctrl+S)',
@@ -7114,26 +7425,9 @@ function App() {
                     h('button', { className: 'dropdown-item', onMouseDown: (e) => { e.preventDefault(); clearAllCollapseMarks(); setEditorMenu(null); } }, h(Icon, { name: 'x', size: 14 }), '清除全篇收合標記'),
                     h('button', { className: 'dropdown-item', onMouseDown: (e) => {
                       e.preventDefault();
+                      unwrapSearchJumpHighlightsInDom(bodyRef.current);
                       document.execCommand('removeFormat');
-                      const sel = window.getSelection();
-                      if (sel && sel.rangeCount > 0 && bodyRef.current) {
-                        const range = sel.getRangeAt(0);
-                        bodyRef.current.querySelectorAll('[style]').forEach(el => {
-                          if (el !== bodyRef.current && el.style.backgroundColor && range.intersectsNode(el)) {
-                            el.style.removeProperty('background-color');
-                            if (!el.style.cssText.trim()) el.removeAttribute('style');
-                          }
-                        });
-                        let node = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentElement : range.startContainer;
-                        while (node && node !== bodyRef.current) {
-                          if (node.style && node.style.backgroundColor) {
-                            node.style.removeProperty('background-color');
-                            if (!node.style.cssText.trim()) node.removeAttribute('style');
-                          }
-                          node = node.parentElement;
-                        }
-                        updateNoteFields({ body: bodyRef.current.innerHTML || '' });
-                      }
+                      removeHighlight();
                       setEditorMenu(null);
                       bodyRef.current?.focus();
                     } }, h(Icon, { name: 'eraser', size: 14 }), '清除選取文字格式')
@@ -7250,7 +7544,26 @@ function App() {
                   }
                   inlineImgLongPressStart.current = null;
                 },
-                onInput: () => {
+                onBeforeInput: (e) => {
+                  if (!e.nativeEvent?.isComposing) unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                },
+                onCompositionStart: () => {
+                  // 若游標不在搜尋高亮 <mark> 內部，開始輸入法組字時就先把搜尋高亮清掉；
+                  // 若游標正好在 <mark> 內，等到組字完成（onCompositionEnd）再清，避免中斷注音組字。
+                  const sel = window.getSelection();
+                  const node = sel?.rangeCount ? sel.getRangeAt(0).startContainer : null;
+                  const el = node ? (node.nodeType === Node.TEXT_NODE ? node.parentElement : node) : null;
+                  if (!el?.closest?.('mark.search-jump-highlight')) unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                },
+                onCompositionEnd: () => {
+                  unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                  updateNoteFields({ body: bodyRef.current?.innerHTML || '' });
+                },
+                onInput: (e) => {
+                  if (!e.nativeEvent?.isComposing) {
+                    unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                    cleanHighlightCarryover(bodyRef.current, e.nativeEvent?.inputType || '');
+                  }
                   const html = bodyRef.current?.innerHTML || '';
                   if (html === '<br>') bodyRef.current.innerHTML = '';
                   const now = Date.now();
@@ -7262,6 +7575,7 @@ function App() {
                   updateNoteFields({ body: bodyRef.current?.innerHTML || '' });
                 },
                 onPaste: (e) => {
+                  unwrapSearchJumpHighlightsInDom(bodyRef.current);
                   const items = Array.from(e.clipboardData?.items || []);
                   const imgItem = items.find(it => it.type.startsWith('image/'));
                   if (imgItem) {
@@ -7358,6 +7672,7 @@ function App() {
                   e.preventDefault();
                 },
                 onCut: (e) => {
+                  unwrapSearchJumpHighlightsInDom(bodyRef.current);
                   const sel = window.getSelection();
                   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
                   const range = sel.getRangeAt(0);
@@ -7379,6 +7694,9 @@ function App() {
                 },
                 onKeyDown: (e) => {
                   if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) { e.preventDefault(); undoBodyEdit(); return; }
+                  if (!e.nativeEvent?.isComposing && (e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter' || e.key === 'Tab')) {
+                    unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                  }
                   if (e.key === 'Backspace' || e.key === 'Delete') {
                     const body = bodyRef.current;
                     if (body && selBreakRef.current && body.contains(selBreakRef.current)) {
