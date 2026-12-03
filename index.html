@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/01 13:45";
+const BUILD_TIME = "2026/12/03 16:52";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -703,9 +703,79 @@ function unwrapSearchJumpHighlightsInDom(root) {
   return true;
 }
 
+const BLOCK_LINE_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'BLOCKQUOTE', 'TABLE', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const STRUCTURAL_CONTAINER_TAGS = new Set(['UL', 'OL', 'TABLE', 'TBODY', 'THEAD', 'TFOOT', 'TR']);
+function isProtectedHighlightEl(el) {
+  return (
+    !el || el.nodeType !== 1 ||
+    el.contentEditable === 'false' ||
+    el.dataset?.liHidden === '1' ||
+    el.classList?.contains('note-tag') ||
+    el.classList?.contains('page-break') ||
+    el.classList?.contains('print-stop') ||
+    el.classList?.contains('li-toggle-mark') ||
+    el.classList?.contains('search-jump-highlight')
+  );
+}
+function hasUserBgColor(el, root) {
+  return Boolean(
+    el && el.nodeType === 1 && el !== root && !isProtectedHighlightEl(el) &&
+    el.style?.backgroundColor
+  );
+}
+
+// 修復舊筆記中因先前跨行上螢光產生的非法巢狀（如 <span style="background-color:..."><div>...</div></span>）：
+// 瀏覽器不會把行內 <span> 的背景色塗在裡面的 <div>/<p>/<li> 上，而且這種非法外殼會讓後續再畫螢光或去色失效。
+// 載入時由內而外拆掉這類外殼（文字色／字級／粗細保留給子區塊），讓文字重新回到合法結構。
+function healBlockWrappingBgSpansHtml(html) {
+  if (!html || !/background/i.test(html) || !/<(span|font)\b/i.test(html)) return html;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  const isBlockNode = (n) => n.nodeType === 1 && (
+    BLOCK_LINE_TAGS.has(n.tagName) ||
+    (n.tagName === 'IMG' && n.hasAttribute('data-inline')) ||
+    n.classList?.contains('page-break') ||
+    n.classList?.contains('print-stop')
+  );
+  const hasBlockChild = (el) => {
+    for (const c of el.childNodes) {
+      if (isBlockNode(c) || (c.nodeType === 1 && hasBlockChild(c))) return true;
+    }
+    return false;
+  };
+  let changed = false;
+  for (let pass = 0; pass < 200; pass++) {
+    const bad = Array.from(tmp.querySelectorAll('span[style], font[style]')).reverse()
+      .find(el => hasUserBgColor(el, tmp) && hasBlockChild(el));
+    if (!bad || !bad.parentNode) break;
+    changed = true;
+    const frag = document.createDocumentFragment();
+    let run = null;
+    const flush = () => { if (run && run.childNodes.length) frag.appendChild(run); run = null; };
+    for (const child of Array.from(bad.childNodes)) {
+      if (isBlockNode(child) || (child.nodeType === 1 && hasBlockChild(child))) {
+        flush();
+        if (child.nodeType === 1) {
+          if (bad.style?.color && !child.style?.color) child.style.color = bad.style.color;
+          if (bad.style?.fontSize && !child.style?.fontSize) child.style.fontSize = bad.style.fontSize;
+          if (bad.style?.fontWeight && !child.style?.fontWeight) child.style.fontWeight = bad.style.fontWeight;
+        }
+        frag.appendChild(child);
+      } else {
+        if (child.nodeType === 3 && !child.textContent && !run) continue;
+        if (!run) run = bad.cloneNode(false);
+        run.appendChild(child);
+      }
+    }
+    flush();
+    bad.parentNode.replaceChild(frag, bad);
+  }
+  return changed ? tmp.innerHTML : html;
+}
+
 function toBodyHtml(body) {
   if (!body) return '';
-  if (BODY_TAG_WHITELIST.test(body)) return stripSearchJumpHighlightsHtml(body);
+  if (BODY_TAG_WHITELIST.test(body)) return healBlockWrappingBgSpansHtml(stripSearchJumpHighlightsHtml(body));
   // 舊版判斷「這段是不是已經是 HTML」的標籤清單漏了 <img>：筆記如果只有一張圖、
   // 沒有其他 br/div 包著（例如貼上圖片就是內容的第一個東西），整段會被誤判成純文字
   // 整個跳脫，畫面上就會看到 &lt;img data-inline=...&gt; 這種亂碼。之後每次編輯存檔
@@ -715,7 +785,7 @@ function toBodyHtml(body) {
     const next = decoded.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
     if (next === decoded) break;
     decoded = next;
-    if (BODY_TAG_WHITELIST.test(decoded)) return stripSearchJumpHighlightsHtml(decoded);
+    if (BODY_TAG_WHITELIST.test(decoded)) return healBlockWrappingBgSpansHtml(stripSearchJumpHighlightsHtml(decoded));
   }
   return body
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -2605,7 +2675,47 @@ function ConfirmModal({ dialog, onClose }) {
   );
 }
 
-function SettingsModal({ open, onClose, lastBackupDays, backupLoading, onExportBackup, onImportBackup, migrateLoading, migrateProgress, cleanupLoading, onMigrateStorage, onCleanupOldData, latestNoteTime, themeMode, onChangeTheme }) {
+// 透過 IndexedDB 持久化 File System Access API 的本機備份資料夾控制代碼（Chrome / Edge 支援）
+const BACKUP_DIR_DB_NAME = '43note-fs';
+const BACKUP_DIR_STORE   = 'handles';
+function openBackupDirDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+    const req = indexedDB.open(BACKUP_DIR_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(BACKUP_DIR_STORE)) {
+        req.result.createObjectStore(BACKUP_DIR_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function loadBackupDirHandle(uid) {
+  if (!uid || !('showDirectoryPicker' in window)) return null;
+  try {
+    const idb = await openBackupDirDb();
+    return await new Promise((resolve) => {
+      const tx = idb.transaction(BACKUP_DIR_STORE, 'readonly');
+      const req = tx.objectStore(BACKUP_DIR_STORE).get(`backupDir_${uid}`);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch { return null; }
+}
+async function saveBackupDirHandle(uid, handle) {
+  if (!uid) return;
+  const idb = await openBackupDirDb();
+  await new Promise((resolve, reject) => {
+    const tx = idb.transaction(BACKUP_DIR_STORE, 'readwrite');
+    if (handle) tx.objectStore(BACKUP_DIR_STORE).put(handle, `backupDir_${uid}`);
+    else tx.objectStore(BACKUP_DIR_STORE).delete(`backupDir_${uid}`);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function SettingsModal({ open, onClose, lastBackupDays, backupLoading, onExportBackup, onImportBackup, canPickBackupDir, backupDirName, onPickBackupDir, onClearBackupDir, migrateLoading, migrateProgress, cleanupLoading, onMigrateStorage, onCleanupOldData, latestNoteTime, themeMode, onChangeTheme }) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -2657,6 +2767,25 @@ function SettingsModal({ open, onClose, lastBackupDays, backupLoading, onExportB
           h('label', { className: 'btn-ghost', style: { ...S.ghostBtn, flex: 1, fontSize: 12.5, opacity: backupLoading ? 0.6 : 1, pointerEvents: backupLoading ? 'none' : 'auto', margin: 0 } },
             h(Icon, { name: 'upload', size: 14 }), '從備份還原',
             h('input', { type: 'file', accept: '.json,application/json', onChange: onImportBackup, style: { display: 'none' } })
+          )
+        ),
+        canPickBackupDir && h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--border)', display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: backupDirName ? 'var(--text-primary)' : 'var(--text-muted)', minWidth: 0 } },
+              h(Icon, { name: 'folder', size: 14, color: backupDirName ? 'var(--accent)' : 'var(--text-faint)' }),
+              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                backupDirName ? `指定資料夾：${backupDirName}` : '尚未指定固定備份資料夾（預設存至「下載」）'
+              )
+            ),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 } },
+              h('button', { className: 'btn-ghost', onClick: onPickBackupDir, disabled: backupLoading, style: { ...S.ghostBtn, padding: '3px 8px', fontSize: 11.5 } },
+                backupDirName ? '更換' : '選擇資料夾'),
+              backupDirName && h('button', { className: 'btn-ghost', onClick: onClearBackupDir, disabled: backupLoading, style: { ...S.ghostBtn, padding: '3px 8px', fontSize: 11.5, color: 'var(--text-muted)' } },
+                '清除')
+            )
+          ),
+          !backupDirName && h('div', { style: { fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.45 } },
+            '設定一次後（例如選擇雲端硬碟裡的「備份檔案」資料夾），之後點「匯出備份檔」就會直接存入該資料夾。'
           )
         )
       ),
@@ -2735,6 +2864,8 @@ function App() {
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [saveStatus, setSaveStatus] = useState('idle'); // 'idle' | 'unsaved' | 'saving' | 'saved'
   const [backupLoading, setBackupLoading] = useState(false);
+  const [backupDirHandle, setBackupDirHandle] = useState(null);
+  const canPickBackupDir = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
   const [migrateLoading, setMigrateLoading] = useState(false);
   const [migrateProgress, setMigrateProgress] = useState('');
   const [cleanupLoading, setCleanupLoading] = useState(false);
@@ -2789,6 +2920,7 @@ function App() {
   const inlineImgLongPressStart = useRef(null); // { img, x, y }
   const inlineImgLongPressFired = useRef(false);
   const savedSelRangeRef   = useRef(null);
+  const highlightRangeRef  = useRef(null);
   const selBreakRef        = useRef(null);
   const overdueAlertShownRef = useRef(false);
   const [canBodyUndo, setCanBodyUndo] = useState(false);
@@ -2926,6 +3058,7 @@ function App() {
     bodyUndoLastPush.current = 0;
     setCanBodyUndo(false);
     selBreakRef.current = null;
+    highlightRangeRef.current = null;
     if (bodyRef.current) {
       bodyRef.current.innerHTML = toBodyHtml(activeNote?.body || '');
       // 舊筆記的自由擺放圖片（.img-free）可能還是用 px 記錄 left/top/width。
@@ -4432,78 +4565,140 @@ function App() {
     const ok = await openNoteById(prev.noteId, prev.projectId);
     if (ok) setNoteNavStack(stack => stack.slice(0, -1));
   };
-  // 對選取範圍逐一套用 perRangeFn（回傳處理後的節點，供最後定位游標用）。
-  // 每一行在 note-body 底下都是獨立的 <div>（Chrome contenteditable 換行機制），
-  // 選取範圍若跨越多行，不能把整段（含多個 block <div>）塞進單一 inline <span>，
-  // 否則會產生 <span><div>…</div><div>…</div></span> 這種不合法巢狀，導致格式套用失效。
-  // 因此跨行時改成逐行各自處理。
-  const applyInlineRangeOp = (perRangeFn) => {
+  // 在開啟螢光筆選單時先備份當下選取範圍，避免手機觸控或重新渲染造成選取遺失。
+  const saveHighlightRange = (preserveNonCollapsed = false) => {
+    const body = bodyRef.current;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && body && body.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      const r = sel.getRangeAt(0);
+      if (preserveNonCollapsed && r.collapsed && highlightRangeRef.current && !highlightRangeRef.current.collapsed &&
+          body.contains(highlightRangeRef.current.startContainer) && body.contains(highlightRangeRef.current.endContainer)) {
+        return;
+      }
+      highlightRangeRef.current = r.cloneRange();
+    }
+  };
+  const getActiveBodyRange = (body) => {
+    if (!body) return null;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0);
+      if (body.contains(r.commonAncestorContainer) && (!r.collapsed || !highlightRangeRef.current || highlightRangeRef.current.collapsed)) {
+        return r;
+      }
+    }
+    const saved = highlightRangeRef.current;
+    if (saved && body.contains(saved.startContainer) && body.contains(saved.endContainer)) {
+      return saved;
+    }
+    if (sel && sel.rangeCount > 0 && body.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      return sel.getRangeAt(0);
+    }
+    return null;
+  };
+  // 收集選取範圍內所有可套用／移除行內格式（螢光標記）的文字節點切片 { node, start, end }。
+  // 改採文字節點層級處理，不依賴「每一行都是 body 直接子 <div>」的假設：
+  // 無論是跨 5 行以上、第一行裸文字接續 <div>、<br> 換行舊筆記、巢狀 <div>、
+  // 項目／編號清單 <ul>/<ol>/<li>、左右並排欄 <table>、或是 Ctrl+A 全選，
+  // 都會在各自的文字節點原位處理，絕不會把區塊 <div>/<li> 塞進 <span> 造成套用失效。
+  const collectSelectedTextSlices = (range, root) => {
+    if (!range || range.collapsed || !root) return [];
+    const isInsideProtected = (node) => {
+      let cur = node.nodeType === Node.TEXT_NODE ? node.parentNode : node;
+      while (cur && cur !== root) {
+        if (isProtectedHighlightEl(cur)) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    };
+    const slices = [];
+    if (range.startContainer === range.endContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
+      const tn = range.startContainer;
+      if (!isInsideProtected(tn) && range.endOffset > range.startOffset) {
+        slices.push({ node: tn, start: range.startOffset, end: range.endOffset });
+      }
+      return slices;
+    }
+    const ancestor = range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+      ? range.commonAncestorContainer.parentNode
+      : range.commonAncestorContainer;
+    const walkRoot = (ancestor && root.contains(ancestor)) ? ancestor : root;
+    const walker = document.createTreeWalker(walkRoot, NodeFilter.SHOW_TEXT);
+    let tn;
+    while ((tn = walker.nextNode())) {
+      const len = tn.nodeValue ? tn.nodeValue.length : 0;
+      if (len === 0 || isInsideProtected(tn)) continue;
+      let start = 0, end = len;
+      if (tn === range.startContainer && tn === range.endContainer) {
+        start = range.startOffset;
+        end = range.endOffset;
+      } else if (tn === range.startContainer) {
+        start = range.startOffset;
+      } else if (tn === range.endContainer) {
+        end = range.endOffset;
+      } else {
+        let c0, c1;
+        try {
+          c0 = range.comparePoint(tn, 0);
+          c1 = range.comparePoint(tn, len);
+        } catch { continue; }
+        if (c0 !== 0 || c1 !== 0) continue;
+      }
+      if (end <= start) continue;
+      const selectedStr = tn.nodeValue.slice(start, end);
+      if (/^[\r\n]+$/.test(selectedStr)) continue;
+      if (!selectedStr.trim() && STRUCTURAL_CONTAINER_TAGS.has(tn.parentNode?.tagName)) continue;
+      slices.push({ node: tn, start, end });
+    }
+    return slices;
+  };
+  const applyInlineRangeOp = (perRangeFn, opts = {}) => {
     const body = bodyRef.current;
     unwrapSearchJumpHighlightsInDom(body);
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) { body?.focus(); return; }
-    const range = sel.getRangeAt(0);
-    if (!body?.contains(range.commonAncestorContainer)) { body?.focus(); return; }
+    const range = getActiveBodyRange(body);
+    highlightRangeRef.current = null;
+    if (!body || !range || range.collapsed) { body?.focus(); return; }
+    const slices = collectSelectedTextSlices(range, body);
+    const hasBlockCleanup = typeof opts.onEmptySlices === 'function';
+    if (!slices.length && !hasBlockCleanup) { body.focus(); return; }
     const now = Date.now();
     if (now - bodyUndoLastPush.current > 800) {
       bodyUndoStack.current = [...bodyUndoStack.current, activeNote.body || ''].slice(-50);
       bodyUndoLastPush.current = now;
       setCanBodyUndo(true);
     }
-    const lineOf = (node) => {
-      let n = node.nodeType === Node.TEXT_NODE ? node.parentNode : node;
-      while (n && n !== body) {
-        if (n.parentNode === body) return n;
-        n = n.parentNode;
-      }
-      return null;
-    };
-    const startLine = lineOf(range.startContainer);
-    const endLine = lineOf(range.endContainer);
+    if (hasBlockCleanup) opts.onEmptySlices(range, body);
     let lastNode = null;
-    if (!startLine || !endLine || startLine === endLine) {
-      lastNode = perRangeFn(range);
-    } else {
-      const lines = [];
-      let n = startLine, guard = 0;
-      while (n && guard++ < 2000) { lines.push(n); if (n === endLine) break; n = n.nextSibling; }
-      if (lines[lines.length - 1] !== endLine) {
-        // 找不到 startLine -> endLine 的兄弟節點路徑（例如跨越清單），退回原本單一 range 處理
-        lastNode = perRangeFn(range);
-      } else {
-        lines.forEach((lineEl, i) => {
-          const r = document.createRange();
-          if (i === 0 && i === lines.length - 1) { r.setStart(range.startContainer, range.startOffset); r.setEnd(range.endContainer, range.endOffset); }
-          else if (i === 0) { r.setStart(range.startContainer, range.startOffset); r.setEnd(lineEl, lineEl.childNodes.length); }
-          else if (i === lines.length - 1) { r.setStart(lineEl, 0); r.setEnd(range.endContainer, range.endOffset); }
-          else { r.selectNodeContents(lineEl); }
-          const node = perRangeFn(r);
-          if (node) lastNode = node;
-        });
-      }
+    slices.forEach(({ node: tn, start, end }) => {
+      if (!tn.isConnected || !body.contains(tn)) return;
+      const len = tn.nodeValue ? tn.nodeValue.length : 0;
+      const safeStart = Math.max(0, Math.min(start, len));
+      const safeEnd = Math.max(safeStart, Math.min(end, len));
+      if (safeEnd <= safeStart) return;
+      const r = document.createRange();
+      r.setStart(tn, safeStart);
+      r.setEnd(tn, safeEnd);
+      const node = perRangeFn(r);
+      if (node) lastNode = node;
+    });
+    const sel = window.getSelection();
+    if (sel) {
+      try {
+        const r2 = document.createRange();
+        if (lastNode && lastNode.isConnected && body.contains(lastNode)) {
+          r2.setStartAfter(lastNode);
+          r2.collapse(true);
+        } else {
+          r2.selectNodeContents(body);
+          r2.collapse(false);
+        }
+        sel.removeAllRanges();
+        sel.addRange(r2);
+      } catch {}
     }
-    const r2 = document.createRange();
-    if (lastNode) { r2.setStartAfter(lastNode); r2.collapse(true); }
-    else { r2.selectNodeContents(body); r2.collapse(false); }
-    sel.removeAllRanges();
-    sel.addRange(r2);
-    updateNoteFields({ body: body?.innerHTML || '' });
-    body?.focus();
+    updateNoteFields({ body: body.innerHTML || '' });
+    body.focus();
   };
-  const BLOCK_LINE_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'BLOCKQUOTE', 'TABLE', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
-  const isProtectedHighlightEl = (el) => (
-    !el || el.nodeType !== 1 ||
-    el.contentEditable === 'false' ||
-    el.classList?.contains('note-tag') ||
-    el.classList?.contains('page-break') ||
-    el.classList?.contains('print-stop') ||
-    el.classList?.contains('li-toggle-mark') ||
-    el.classList?.contains('search-jump-highlight')
-  );
-  const hasUserBgColor = (el, root) => (
-    el && el.nodeType === 1 && el !== root && !isProtectedHighlightEl(el) &&
-    Boolean(el.style?.backgroundColor)
-  );
   // 若選取範圍 r 的起點或終點位於「帶有螢光背景色的行內元素（如 <span style="background-color:...">）」內部，
   // 在起點與終點將該行內祖先拆開，並把 r 擴展到完整包住中間那一段，
   // 這樣 extractContents() 才能真正取出／改色／移除螢光背景，不會只抽到裡面文字又放回原本的螢光 span。
@@ -4531,6 +4726,13 @@ function App() {
       return t.toString() === '' && !t.cloneContents().querySelector('img, br');
     };
 
+    const pruneEmptyInlines = (el) => {
+      if (!el || el.nodeType !== 1) return;
+      Array.from(el.querySelectorAll('span, b, strong, i, em, u, s, strike, font')).reverse().forEach(n => {
+        if (!n.textContent && !n.querySelector('img, br') && n.parentNode) n.parentNode.removeChild(n);
+      });
+    };
+
     // 先拆終點（只會動到終點之後的節點，不影響起點）
     const endTop = findTopInlineBg(r.endContainer);
     if (endTop && endTop.parentNode) {
@@ -4545,6 +4747,8 @@ function App() {
         const tailFrag = tailRange.extractContents();
         const after = endTop.cloneNode(false);
         after.appendChild(tailFrag);
+        pruneEmptyInlines(endTop);
+        pruneEmptyInlines(after);
         endTop.parentNode.insertBefore(after, endTop.nextSibling);
         r.setEndAfter(endTop);
       }
@@ -4567,6 +4771,8 @@ function App() {
         const tailFrag = tailRange.extractContents();
         const mid = startTop.cloneNode(false);
         mid.appendChild(tailFrag);
+        pruneEmptyInlines(startTop);
+        pruneEmptyInlines(mid);
         parent.insertBefore(mid, startTop.nextSibling);
         r.setStartBefore(mid);
         if (endWasRightAfterStartTop) r.setEndAfter(mid);
@@ -4714,14 +4920,14 @@ function App() {
     });
   };
   const removeHighlight = () => {
-    const sel = window.getSelection();
     const body = bodyRef.current;
-    if (!sel || sel.rangeCount === 0 || !body) { body?.focus(); return; }
-    const range = sel.getRangeAt(0);
-    if (!body.contains(range.commonAncestorContainer)) { body.focus(); return; }
+    if (!body) return;
     unwrapSearchJumpHighlightsInDom(body);
+    const range = getActiveBodyRange(body);
+    if (!range) { highlightRangeRef.current = null; body.focus(); return; }
     // 沒反白選字（僅把游標停在螢光文字上）直接點「取消螢光標記」時，清除游標所在螢光區並保留游標位置
-    if (sel.isCollapsed) {
+    if (range.collapsed) {
+      highlightRangeRef.current = null;
       const targets = [];
       let cur = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentNode : range.startContainer;
       while (cur && cur !== body) {
@@ -4749,13 +4955,16 @@ function App() {
           parent.removeChild(el);
         }
       });
-      try {
-        const r2 = document.createRange();
-        r2.setStart(saved.sc, saved.so);
-        r2.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(r2);
-      } catch {}
+      const sel = window.getSelection();
+      if (sel) {
+        try {
+          const r2 = document.createRange();
+          r2.setStart(saved.sc, saved.so);
+          r2.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r2);
+        } catch {}
+      }
       updateNoteFields({ body: body.innerHTML || '' });
       body.focus();
       return;
@@ -4780,6 +4989,19 @@ function App() {
       const lastNode = frag.lastChild;
       r.insertNode(frag);
       return lastNode;
+    }, {
+      onEmptySlices: (selRange, root) => {
+        root.querySelectorAll('[style]').forEach(el => {
+          if (BLOCK_LINE_TAGS.has(el.tagName) && hasUserBgColor(el, root)) {
+            try {
+              if (selRange.intersectsNode(el)) {
+                el.style.removeProperty('background-color');
+                if (!el.style.cssText.trim()) el.removeAttribute('style');
+              }
+            } catch {}
+          }
+        });
+      }
     });
   };
   const trashNote = async (id) => {
@@ -5397,9 +5619,48 @@ function App() {
 
   const BACKUP_LS_KEY = `lastBackupAt_${user?.uid || ''}`;
 
+  // 登入後載入先前指定過的本機備份資料夾控制代碼
+  useEffect(() => {
+    let alive = true;
+    if (!user?.uid) { setBackupDirHandle(null); return; }
+    loadBackupDirHandle(user.uid).then(h => { if (alive) setBackupDirHandle(h); });
+    return () => { alive = false; };
+  }, [user?.uid]);
+
+  const pickBackupDir = async () => {
+    if (!canPickBackupDir) {
+      notify('目前瀏覽器不支援指定本機資料夾（請使用電腦版 Chrome 或 Edge）。', 'info', 4000);
+      return;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ id: '43note-backup-dir', mode: 'readwrite' });
+      await saveBackupDirHandle(user.uid, handle);
+      setBackupDirHandle(handle);
+      notify(`已指定備份資料夾：「${handle.name}」，之後點「匯出備份檔」會直接存到這裡！`, 'success', 4500);
+    } catch (err) {
+      if (err?.name !== 'AbortError') notify('選擇備份資料夾失敗：' + err.message, 'error', 4000);
+    }
+  };
+
+  const clearBackupDir = async () => {
+    try { await saveBackupDirHandle(user?.uid, null); } catch {}
+    setBackupDirHandle(null);
+    notify('已取消指定資料夾，改回預設瀏覽器下載位置。', 'info', 3000);
+  };
+
   const exportBackup = async () => {
     setBackupLoading(true);
     try {
+      // 必須趁使用者剛點擊按鈕（仍在 user activation 有效期間內）先確認／請求資料夾寫入權限，
+      // 否則等 Firestore 抓完資料（可能超過 5 秒）才請求權限會被瀏覽器擋掉。
+      let targetDirHandle = null;
+      if (backupDirHandle && typeof backupDirHandle.queryPermission === 'function') {
+        try {
+          let perm = await backupDirHandle.queryPermission({ mode: 'readwrite' });
+          if (perm === 'prompt') perm = await backupDirHandle.requestPermission({ mode: 'readwrite' });
+          if (perm === 'granted') targetDirHandle = backupDirHandle;
+        } catch {}
+      }
       const [projSnap, noteSnap, taskSnap] = await Promise.all([
         getDocs(collection(db, `users/${user.uid}/projects`)),
         getDocs(collection(db, `users/${user.uid}/notes`)),
@@ -5419,15 +5680,34 @@ function App() {
       };
       const json = JSON.stringify(data, (_, v) =>
         v && typeof v.toDate === 'function' ? v.toDate().toISOString() : v, 2);
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `照片筆記備份_${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const filename = `照片筆記備份_${new Date().toISOString().slice(0, 10)}.json`;
+      let savedToFolder = false;
+      if (targetDirHandle) {
+        try {
+          const fh = await targetDirHandle.getFileHandle(filename, { create: true });
+          const writable = await fh.createWritable();
+          await writable.write(json);
+          await writable.close();
+          savedToFolder = true;
+        } catch (writeErr) {
+          notify(`無法寫入「${targetDirHandle.name}」（${writeErr.message}），已自動改為一般下載`, 'warning', 5000);
+        }
+      }
+      if (!savedToFolder) {
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
       localStorage.setItem(BACKUP_LS_KEY, Date.now().toString());
-      notify(`備份完成！專案 ${data.projects.length} 個、筆記 ${data.notes.length} 筆、任務 ${data.tasks.length} 個`, 'success', 4500);
+      notify(
+        (savedToFolder ? `已備份至「${targetDirHandle.name}」資料夾！` : '備份完成！') +
+        `專案 ${data.projects.length} 個、筆記 ${data.notes.length} 筆、任務 ${data.tasks.length} 個`,
+        'success', 4500
+      );
     } catch (err) { notify('備份失敗：' + err.message, 'error', 4500); }
     finally { setBackupLoading(false); }
   };
@@ -6119,6 +6399,10 @@ function App() {
       backupLoading,
       onExportBackup: exportBackup,
       onImportBackup: importBackup,
+      canPickBackupDir,
+      backupDirName: backupDirHandle?.name || '',
+      onPickBackupDir: pickBackupDir,
+      onClearBackupDir: clearBackupDir,
       migrateLoading,
       migrateProgress,
       cleanupLoading,
@@ -7372,7 +7656,8 @@ function App() {
                 h('div', { className: 'dropdown-wrap' },
                   h('button', {
                     className: 'fmt-btn' + (editorMenu === 'highlight' ? ' is-active' : ''),
-                    onMouseDown: (e) => { e.preventDefault(); setEditorMenu(m => m === 'highlight' ? null : 'highlight'); },
+                    onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(true); setEditorMenu(m => m === 'highlight' ? null : 'highlight'); },
+                    onTouchStart: () => { saveHighlightRange(false); },
                     title: '螢光標記',
                     style: S.fmtBtn
                   }, h(Icon, { name: 'highlighter', size: 14 })),
@@ -7382,11 +7667,15 @@ function App() {
                       ...[['#fef08a','黃'],['#bbf7d0','綠'],['#bfdbfe','藍'],['#fbcfe8','粉'],['#fed7aa','橘']].map(([c, label]) =>
                         h('button', { key: c,
                           onMouseDown: (e) => { e.preventDefault(); applyHighlight(c); setEditorMenu(null); },
+                          onTouchEnd: (e) => { e.preventDefault(); applyHighlight(c); setEditorMenu(null); },
                           title: `螢光標記（${label}）`,
                           style: { width: 24, height: 24, borderRadius: 6, background: c, border: '1px solid rgba(0,0,0,0.14)', cursor: 'pointer', padding: 0 } })
                       )
                     ),
-                    h('button', { className: 'dropdown-item', onMouseDown: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); }, style: { padding: '5px 6px', fontSize: 12 } },
+                    h('button', { className: 'dropdown-item',
+                      onMouseDown: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
+                      onTouchEnd: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
+                      style: { padding: '5px 6px', fontSize: 12 } },
                       h(Icon, { name: 'x', size: 13 }), '取消螢光標記')
                   )
                 ),
