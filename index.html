@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/03 16:52";
+const BUILD_TIME = "2026/12/11 12:17";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -2921,10 +2921,12 @@ function App() {
   const inlineImgLongPressFired = useRef(false);
   const savedSelRangeRef   = useRef(null);
   const highlightRangeRef  = useRef(null);
+  const fmtTouchStartRef   = useRef(null);
   const selBreakRef        = useRef(null);
   const overdueAlertShownRef = useRef(false);
   const [canBodyUndo, setCanBodyUndo] = useState(false);
-  const [fontColor, setFontColor] = useState('#111827');
+  const [fontColor, setFontColor] = useState(() => localStorage.getItem('noteFontColor') || '#d97706');
+  const [highlightColor, setHighlightColor] = useState(() => localStorage.getItem('noteHighlightColor') || '#fef08a');
   const [inlineFontSize, setInlineFontSize] = useState(16);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const [noteImages, setNoteImages] = useState([]);
@@ -4565,7 +4567,7 @@ function App() {
     const ok = await openNoteById(prev.noteId, prev.projectId);
     if (ok) setNoteNavStack(stack => stack.slice(0, -1));
   };
-  // 在開啟螢光筆選單時先備份當下選取範圍，避免手機觸控或重新渲染造成選取遺失。
+  // 在開啟文字顏色／螢光筆選單時先備份當下選取範圍，避免手機觸控或重新渲染造成選取遺失。
   const saveHighlightRange = (preserveNonCollapsed = false) => {
     const body = bodyRef.current;
     const sel = window.getSelection();
@@ -4576,6 +4578,8 @@ function App() {
         return;
       }
       highlightRangeRef.current = r.cloneRange();
+    } else if (!preserveNonCollapsed) {
+      highlightRangeRef.current = null;
     }
   };
   const getActiveBodyRange = (body) => {
@@ -4596,6 +4600,49 @@ function App() {
     }
     return null;
   };
+  const hasActiveTextSelection = () => {
+    const body = bodyRef.current;
+    const range = getActiveBodyRange(body);
+    return !!(body && range && !range.collapsed);
+  };
+  const applyFontColor = (color) => {
+    const body = bodyRef.current;
+    const range = getActiveBodyRange(body);
+    highlightRangeRef.current = null;
+    if (!body || !range || range.collapsed) return false;
+    const sel = window.getSelection();
+    if (sel) {
+      try {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch {}
+    }
+    const now = Date.now();
+    if (now - bodyUndoLastPush.current > 800) {
+      bodyUndoStack.current = [...bodyUndoStack.current, activeNote.body || ''].slice(-50);
+      bodyUndoLastPush.current = now;
+      setCanBodyUndo(true);
+    }
+    document.execCommand('foreColor', false, color);
+    updateNoteFields({ body: body.innerHTML || '' });
+    body.focus();
+    return true;
+  };
+  const touchTapProps = (action) => ({
+    onTouchStart: (e) => {
+      saveHighlightRange(false);
+      const t = e.touches?.[0];
+      fmtTouchStartRef.current = t ? { x: t.clientX, y: t.clientY } : null;
+    },
+    onTouchEnd: (e) => {
+      const start = fmtTouchStartRef.current;
+      fmtTouchStartRef.current = null;
+      const t = e.changedTouches?.[0];
+      if (start && t && Math.hypot(t.clientX - start.x, t.clientY - start.y) > 10) return;
+      e.preventDefault();
+      action();
+    }
+  });
   // 收集選取範圍內所有可套用／移除行內格式（螢光標記）的文字節點切片 { node, start, end }。
   // 改採文字節點層級處理，不依賴「每一行都是 body 直接子 <div>」的假設：
   // 無論是跨 5 行以上、第一行裸文字接續 <div>、<br> 換行舊筆記、巢狀 <div>、
@@ -7628,57 +7675,119 @@ function App() {
                 h('button', { className: 'fmt-btn', onMouseDown: (e) => { e.preventDefault(); const n = Math.min(96, inlineFontSize + 2); setInlineFontSize(n); applyInlineFontSize(n); }, style: { ...S.fmtBtn, fontWeight: 600 }, title: '放大字級' }, 'A+'),
                 h('div', { style: S.fmtDivider }),
 
-                // 文字顏色 Popover
-                h('div', { className: 'dropdown-wrap' },
-                  h('button', {
-                    className: 'fmt-btn' + (editorMenu === 'color' ? ' is-active' : ''),
-                    onMouseDown: (e) => { e.preventDefault(); setEditorMenu(m => m === 'color' ? null : 'color'); },
-                    title: '文字顏色',
-                    style: { ...S.fmtBtn, flexDirection: 'column', gap: 1, padding: '2px 7px' }
-                  },
-                    h('span', { style: { fontSize: 12, fontWeight: 700, lineHeight: 1 } }, 'A'),
-                    h('span', { style: { width: 14, height: 3, borderRadius: 2, background: fontColor } })
-                  ),
-                  editorMenu === 'color' && h('div', { className: 'dropdown-menu', style: { minWidth: 168, padding: 8 }, onMouseDown: e => e.preventDefault() },
-                    h('div', { className: 'dropdown-section', style: { padding: '0 2px 6px' } }, '文字顏色'),
-                    h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 } },
-                      ...['#111827','#6b7280','#dc2626','#d97706','#059669','#2563eb','#7c3aed','#db2777'].map(c =>
-                        h('button', { key: c,
-                          onMouseDown: (e) => { e.preventDefault(); document.execCommand('foreColor', false, c); setFontColor(c); setEditorMenu(null); bodyRef.current?.focus(); },
-                          title: c,
-                          style: { width: 26, height: 26, borderRadius: 7, background: c, border: fontColor === c ? '2px solid var(--accent)' : '1px solid rgba(0,0,0,0.14)', cursor: 'pointer', padding: 0, margin: '0 auto' } })
+                // 文字顏色（有選文字直接套用目前預設色；未選文字展開色盤並記住為下次預設色）
+                (() => {
+                  const triggerColorMain = () => {
+                    if (hasActiveTextSelection()) {
+                      applyFontColor(fontColor);
+                      setEditorMenu(null);
+                    } else {
+                      setEditorMenu(m => m === 'color' ? null : 'color');
+                    }
+                  };
+                  const toggleColorMenu = () => {
+                    setEditorMenu(m => m === 'color' ? null : 'color');
+                  };
+                  const pickFontColor = (c, label) => {
+                    setFontColor(c);
+                    localStorage.setItem('noteFontColor', c);
+                    const applied = applyFontColor(c);
+                    setEditorMenu(null);
+                    if (!applied) notify(`文字預設顏色已設為${label}`, 'info', 1600);
+                  };
+                  return h('div', { className: 'dropdown-wrap', style: { alignItems: 'center' } },
+                    h('button', {
+                      className: 'fmt-btn' + (editorMenu === 'color' ? ' is-active' : ''),
+                      onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(false); triggerColorMain(); },
+                      ...touchTapProps(triggerColorMain),
+                      title: '文字顏色（有選字直接套用目前預設色；未選字可切換預設色）',
+                      style: { ...S.fmtBtn, flexDirection: 'column', gap: 1, padding: '2px 5px 2px 7px', borderRadius: '6px 0 0 6px' }
+                    },
+                      h('span', { style: { fontSize: 12, fontWeight: 700, lineHeight: 1 } }, 'A'),
+                      h('span', { style: { width: 14, height: 3, borderRadius: 2, background: fontColor } })
+                    ),
+                    h('button', {
+                      className: 'fmt-btn' + (editorMenu === 'color' ? ' is-active' : ''),
+                      onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(true); toggleColorMenu(); },
+                      ...touchTapProps(toggleColorMenu),
+                      title: '選擇文字顏色',
+                      style: { ...S.fmtBtn, minWidth: 14, padding: '0 2px', borderRadius: '0 6px 6px 0', marginLeft: -1 }
+                    }, h(Icon, { name: 'chevronDown', size: 10 })),
+                    editorMenu === 'color' && h('div', { className: 'dropdown-menu', style: { minWidth: 168, padding: 8 }, onMouseDown: e => e.preventDefault() },
+                      h('div', { className: 'dropdown-section', style: { padding: '0 2px 6px' } }, '文字顏色（選取即記住預設）'),
+                      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 } },
+                        ...[['#111827','黑'],['#6b7280','灰'],['#dc2626','紅'],['#d97706','黃'],['#059669','綠'],['#2563eb','藍'],['#7c3aed','紫'],['#db2777','粉']].map(([c, label]) =>
+                          h('button', { key: c,
+                            onMouseDown: (e) => { e.preventDefault(); pickFontColor(c, label); },
+                            onTouchEnd: (e) => { e.preventDefault(); pickFontColor(c, label); },
+                            title: `文字顏色（${label}）`,
+                            style: { width: 26, height: 26, borderRadius: 7, background: c, border: fontColor === c ? '2px solid var(--accent)' : '1px solid rgba(0,0,0,0.14)', cursor: 'pointer', padding: 0, margin: '0 auto' } })
+                        )
                       )
                     )
-                  )
-                ),
+                  );
+                })(),
 
-                // 螢光筆 Popover
-                h('div', { className: 'dropdown-wrap' },
-                  h('button', {
-                    className: 'fmt-btn' + (editorMenu === 'highlight' ? ' is-active' : ''),
-                    onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(true); setEditorMenu(m => m === 'highlight' ? null : 'highlight'); },
-                    onTouchStart: () => { saveHighlightRange(false); },
-                    title: '螢光標記',
-                    style: S.fmtBtn
-                  }, h(Icon, { name: 'highlighter', size: 14 })),
-                  editorMenu === 'highlight' && h('div', { className: 'dropdown-menu', style: { minWidth: 176, padding: 8 }, onMouseDown: e => e.preventDefault() },
-                    h('div', { className: 'dropdown-section', style: { padding: '0 2px 6px' } }, '螢光標記'),
-                    h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 } },
-                      ...[['#fef08a','黃'],['#bbf7d0','綠'],['#bfdbfe','藍'],['#fbcfe8','粉'],['#fed7aa','橘']].map(([c, label]) =>
-                        h('button', { key: c,
-                          onMouseDown: (e) => { e.preventDefault(); applyHighlight(c); setEditorMenu(null); },
-                          onTouchEnd: (e) => { e.preventDefault(); applyHighlight(c); setEditorMenu(null); },
-                          title: `螢光標記（${label}）`,
-                          style: { width: 24, height: 24, borderRadius: 6, background: c, border: '1px solid rgba(0,0,0,0.14)', cursor: 'pointer', padding: 0 } })
-                      )
+                // 螢光筆（有選文字直接套用目前預設色；未選文字展開色盤並記住為下次預設色）
+                (() => {
+                  const triggerHighlightMain = () => {
+                    if (hasActiveTextSelection()) {
+                      applyHighlight(highlightColor);
+                      setEditorMenu(null);
+                    } else {
+                      setEditorMenu(m => m === 'highlight' ? null : 'highlight');
+                    }
+                  };
+                  const toggleHighlightMenu = () => {
+                    setEditorMenu(m => m === 'highlight' ? null : 'highlight');
+                  };
+                  const pickHighlightColor = (c, label) => {
+                    setHighlightColor(c);
+                    localStorage.setItem('noteHighlightColor', c);
+                    if (hasActiveTextSelection()) {
+                      applyHighlight(c);
+                    } else {
+                      notify(`螢光筆預設顏色已設為${label}`, 'info', 1600);
+                    }
+                    setEditorMenu(null);
+                  };
+                  return h('div', { className: 'dropdown-wrap', style: { alignItems: 'center' } },
+                    h('button', {
+                      className: 'fmt-btn' + (editorMenu === 'highlight' ? ' is-active' : ''),
+                      onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(false); triggerHighlightMain(); },
+                      ...touchTapProps(triggerHighlightMain),
+                      title: '螢光標記（有選字直接套用目前預設色；未選字可切換預設色）',
+                      style: { ...S.fmtBtn, flexDirection: 'column', gap: 1, padding: '2px 5px 2px 7px', borderRadius: '6px 0 0 6px' }
+                    },
+                      h(Icon, { name: 'highlighter', size: 13 }),
+                      h('span', { style: { width: 14, height: 3, borderRadius: 2, background: highlightColor, border: '1px solid rgba(0,0,0,0.16)', boxSizing: 'border-box' } })
                     ),
-                    h('button', { className: 'dropdown-item',
-                      onMouseDown: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
-                      onTouchEnd: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
-                      style: { padding: '5px 6px', fontSize: 12 } },
-                      h(Icon, { name: 'x', size: 13 }), '取消螢光標記')
-                  )
-                ),
+                    h('button', {
+                      className: 'fmt-btn' + (editorMenu === 'highlight' ? ' is-active' : ''),
+                      onMouseDown: (e) => { e.preventDefault(); saveHighlightRange(true); toggleHighlightMenu(); },
+                      ...touchTapProps(toggleHighlightMenu),
+                      title: '選擇螢光標記顏色',
+                      style: { ...S.fmtBtn, minWidth: 14, padding: '0 2px', borderRadius: '0 6px 6px 0', marginLeft: -1 }
+                    }, h(Icon, { name: 'chevronDown', size: 10 })),
+                    editorMenu === 'highlight' && h('div', { className: 'dropdown-menu', style: { minWidth: 184, padding: 8 }, onMouseDown: e => e.preventDefault() },
+                      h('div', { className: 'dropdown-section', style: { padding: '0 2px 6px' } }, '螢光標記（選取即記住預設）'),
+                      h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 } },
+                        ...[['#fef08a','黃'],['#bbf7d0','綠'],['#bfdbfe','藍'],['#fbcfe8','粉'],['#fed7aa','橘']].map(([c, label]) =>
+                          h('button', { key: c,
+                            onMouseDown: (e) => { e.preventDefault(); pickHighlightColor(c, label); },
+                            onTouchEnd: (e) => { e.preventDefault(); pickHighlightColor(c, label); },
+                            title: `螢光標記（${label}）`,
+                            style: { width: 26, height: 26, borderRadius: 7, background: c, border: highlightColor === c ? '2px solid var(--accent)' : '1px solid rgba(0,0,0,0.16)', cursor: 'pointer', padding: 0 } })
+                        )
+                      ),
+                      h('button', { className: 'dropdown-item',
+                        onMouseDown: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
+                        onTouchEnd: (e) => { e.preventDefault(); removeHighlight(); setEditorMenu(null); },
+                        style: { padding: '5px 6px', fontSize: 12 } },
+                        h(Icon, { name: 'x', size: 13 }), '取消螢光標記')
+                    )
+                  );
+                })(),
 
                 h('div', { style: S.fmtDivider }),
                 h('button', { className: 'fmt-btn', onMouseDown: (e) => { e.preventDefault(); document.execCommand('insertUnorderedList'); bodyRef.current?.focus(); }, style: S.fmtBtn, title: '項目符號清單' }, h(Icon, { name: 'list', size: 14 })),
