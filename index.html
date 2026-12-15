@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/11 12:17";
+const BUILD_TIME = "2026/12/15 13:46";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -6462,13 +6462,28 @@ function App() {
   );
 
   // 渲染專案列表 (Sidebar)
+  const isDarkTheme = themeMode === 'dark' || (themeMode === 'system' && typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+  const toggleDarkMode = () => setThemeMode(isDarkTheme ? 'light' : 'dark');
   const sidebar = h('aside', { className: mobileView === 'sidebar' ? 'mobile-full-width' : 'hide-on-mobile',
     style: { ...S.sidebar, width: sidebarCollapsed ? 0 : sidebarWidth, padding: sidebarCollapsed ? 0 : S.sidebar.padding, borderRight: sidebarCollapsed ? 'none' : S.sidebar.borderRight, overflow: 'hidden' },
     ...swipeHandlers('sidebar') },
-    h('div', { style: S.brand },
+    h('div', { style: { ...S.brand, gap: 6 } },
       h('span', { style: { width: 26, height: 26, borderRadius: 7, background: 'var(--accent)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 } },
         h(Icon, { name: 'camera', size: 15, strokeWidth: 2 })),
       h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, '照片筆記'),
+      h('button', {
+        className: 'btn-ghost',
+        onClick: toggleDarkMode,
+        title: isDarkTheme ? '切換為淺色模式' : '切換為深色模式',
+        'aria-label': isDarkTheme ? '切換為淺色模式' : '切換為深色模式',
+        style: {
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          width: 28, height: 26, flexShrink: 0,
+          background: 'var(--bg-subtle)', border: '1px solid var(--border)',
+          borderRadius: 7, cursor: 'pointer', padding: 0,
+          color: isDarkTheme ? 'var(--warning)' : 'var(--text-muted)'
+        }
+      }, h(Icon, { name: isDarkTheme ? 'sun' : 'moon', size: 13 })),
       h('button', {
         className: 'btn-ghost',
         onClick: () => { setGlobalSearchOpen(true); setGlobalSearchQuery(''); },
