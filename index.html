@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/15 13:46";
+const BUILD_TIME = "2026/12/16 18:59";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -5573,6 +5573,7 @@ function App() {
     arr.forEach((item, idx) => batch.update(doc(db, `${col}/${item.id}`), { sortOrder: (idx + 1) * 1000 }));
     await batch.commit();
   };
+  const isTopPinnedProject = (p) => Boolean(p && (p.topPinned === true || (p.topPinned === undefined && p.name === '43-案件總覽')));
   const toggleProjectPin = async (id, pinned) => {
     await updateDoc(doc(db, `users/${user.uid}/projects/${id}`), { pinned: !pinned });
   };
@@ -6526,7 +6527,32 @@ function App() {
       },
         h(Icon, { name: 'calendar', size: 15 }),
         h('span', { style: { flex: 1, textAlign: 'left' } }, '日曆總覽')
-      )
+      ),
+      ...activeProjects.filter(isTopPinnedProject).map(p => {
+        const isAct = activeProject?.id === p.id && !showAllTasks && !showTrash;
+        const hasOverdue = overdueProjectIds.has(p.id);
+        return h('button', {
+          key: `top-proj-${p.id}`,
+          className: 'nav-item' + (isAct ? ' is-active' : ''),
+          onClick: () => {
+            saveIfDirtyRef.current?.();
+            setSaveStatus('idle');
+            setShowAllTasks(false);
+            setShowTrash(false);
+            setActiveProject(p);
+            setActiveNote(null);
+            setSearch("");
+            setTab('notes');
+            setMobileView('list');
+          },
+          style: hasOverdue && !isAct ? { color: 'var(--danger)' } : undefined
+        },
+          hasOverdue
+            ? h('span', { title: '有逾期任務', style: { width: 8, height: 8, borderRadius: '50%', background: 'var(--danger)', flexShrink: 0, margin: '0 3px' } })
+            : h(Icon, { name: 'clipboard', size: 15 }),
+          h('span', { style: { flex: 1, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, p.name)
+        );
+      })
     ),
     h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px 6px', borderTop: '1px solid var(--border-subtle)', paddingTop: 10 } },
       h('span', { style: { fontSize: 11, fontWeight: 600, color: 'var(--text-faint)', letterSpacing: '0.05em' } }, `專案 (${activeProjects.length})`),
@@ -6554,7 +6580,7 @@ function App() {
       !showTrash && [
         ...(() => {
           const renderProjectFolderNode = (folder, depth, colorIdx) => {
-            const fps = activeProjects.filter(p => p.folderId === folder.id);
+            const fps = activeProjects.filter(p => p.folderId === folder.id && !isTopPinnedProject(p));
             const childFolders = sortedProjectFolders.filter(f => f.parentId === folder.id);
             const collapsed = collapsedFolders.has(folder.id);
             const accent = FOLDER_ACCENTS[colorIdx % FOLDER_ACCENTS.length];
@@ -6631,7 +6657,7 @@ function App() {
           };
           return sortedProjectFolders.filter(f => !f.parentId).map((folder, fi) => renderProjectFolderNode(folder, 0, fi));
         })(),
-        ...activeProjects.filter(p => !p.folderId).map(p =>
+        ...activeProjects.filter(p => !p.folderId && !isTopPinnedProject(p)).map(p =>
           h(ProjectItem, {
             key: p.id, project: p, isActive: activeProject?.id === p.id, hasOverdue: overdueProjectIds.has(p.id),
             onClick: () => { saveIfDirtyRef.current?.(); setSaveStatus('idle'); setShowAllTasks(false); setShowTrash(false); setActiveProject(p); setActiveNote(null); setSearch(""); setTab('notes'); setMobileView('list'); },
