@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/16 18:59";
+const BUILD_TIME = "2026/12/18 10:29";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -2279,6 +2279,23 @@ function PhotoCropper({ src, onSave, onClose }) {
   );
 }
 
+// 照片檢視器：浮動視窗（不擋住筆記），可拖曳標題列移動、拖右下角調整大小，
+// 開著時背後的筆記照樣可以點、可以打字，方便邊看照片邊寫筆記。位置與大小記在 localStorage。
+const LIGHTBOX_RECT_KEY = 'lightboxFloatRect';
+function defaultLightboxRect() {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (vw < 768) return { x: 8, y: 8, w: vw - 16, h: Math.round(vh * 0.45) };
+  const w = Math.min(560, vw - 24), hh = Math.min(500, Math.round(vh * 0.65));
+  return { x: vw - w - 16, y: 64, w, h: hh };
+}
+function clampLightboxRect(r) {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const w = Math.max(240, Math.min(r.w, vw - 8));
+  const hh = Math.max(180, Math.min(r.h, vh - 8));
+  const x = Math.max(4 - w + 80, Math.min(r.x, vw - 80));
+  const y = Math.max(0, Math.min(r.y, vh - 40));
+  return { x, y, w, h: hh };
+}
 function Lightbox({ image, onClose }) {
   const isGallery = Array.isArray(image?.list) && image.list.length > 0;
   const list = isGallery ? image.list : [image];
@@ -2292,6 +2309,14 @@ function Lightbox({ image, onClose }) {
   const [baseDims, setBaseDims] = useState({ w: 0, h: 0 });
   const pinchDist = useRef(null);
   const swipeStart = useRef(null);
+  const [rect, setRect] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(LIGHTBOX_RECT_KEY) || 'null');
+      if (saved && window.innerWidth >= 768) return clampLightboxRect(saved);
+    } catch {}
+    return clampLightboxRect(defaultLightboxRect());
+  });
+  const [fitTick, setFitTick] = useState(0);
 
   useEffect(() => {
     setCurIdx(isGallery ? (image.index || 0) : 0);
@@ -2304,6 +2329,9 @@ function Lightbox({ image, onClose }) {
 
   useEffect(() => {
     const onKey = (e) => {
+      // 浮動視窗開著時使用者可能正在筆記裡打字：游標在可編輯區域時不攔截任何按鍵
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       if (e.key === 'Escape') onClose();
       else if (e.key === 'ArrowLeft') goPrev();
       else if (e.key === 'ArrowRight') goNext();
@@ -2312,13 +2340,56 @@ function Lightbox({ image, onClose }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose, goPrev, goNext]);
 
+  // 視窗大小改變（拖右下角、瀏覽器縮放）時，照片重新依容器大小縮放
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let t = null;
+    const ro = new ResizeObserver(() => { clearTimeout(t); t = setTimeout(() => setFitTick(n => n + 1), 60); });
+    ro.observe(el);
+    return () => { clearTimeout(t); ro.disconnect(); };
+  }, []);
+
+  useEffect(() => {
+    const onWinResize = () => setRect(r => clampLightboxRect(r));
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, []);
+
+  const saveRect = (r) => { try { if (window.innerWidth >= 768) localStorage.setItem(LIGHTBOX_RECT_KEY, JSON.stringify(r)); } catch {} };
+
+  const startDrag = (mode) => (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (mode === 'move' && e.target.closest('button')) return;
+    e.preventDefault();
+    const sx = e.clientX, sy = e.clientY, start = rect;
+    let last = start;
+    const onMove = (ev) => {
+      const dx = ev.clientX - sx, dy = ev.clientY - sy;
+      last = clampLightboxRect(mode === 'move'
+        ? { ...start, x: start.x + dx, y: start.y + dy }
+        : { ...start, w: start.w + dx, h: start.h + dy });
+      setRect(last);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      saveRect(last);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
   useEffect(() => {
     if (!currentImg) return;
     const img = document.createElement('img');
     img.onload = () => {
       const c = canvasRef.current; if (!c) return;
-      const maxW = window.innerWidth * 0.90;
-      const maxH = window.innerHeight * 0.78;
+      const box = containerRef.current;
+      const maxW = Math.max(80, (box?.clientWidth || window.innerWidth * 0.9) - 4);
+      const maxH = Math.max(80, (box?.clientHeight || window.innerHeight * 0.78) - 4);
       const scale = Math.min(1, maxW / img.width, maxH / img.height);
       const cssW = Math.round(img.width * scale);
       const cssH = Math.round(img.height * scale);
@@ -2369,7 +2440,7 @@ function Lightbox({ image, onClose }) {
       }
     };
     img.src = currentImg.url || currentImg.dataUrl;
-  }, [currentImg]);
+  }, [currentImg, fitTick]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -2407,76 +2478,78 @@ function Lightbox({ image, onClose }) {
   };
 
   const changeZoom = (delta) => setZoom(z => Math.max(0.3, Math.min(6, z + delta)));
-  const btnStyle = { display: 'inline-flex', alignItems: 'center', gap: 5, background: 'rgba(255,255,255,.16)', color: '#fff', border: '1px solid rgba(255,255,255,.15)', borderRadius: 8, padding: '6px 12px', cursor: 'pointer', fontSize: 13, fontWeight: 500 };
+  const btnStyle = { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, background: 'rgba(255,255,255,.14)', color: '#fff', border: '1px solid rgba(255,255,255,.14)', borderRadius: 7, padding: '4px 8px', cursor: 'pointer', fontSize: 12, fontWeight: 500, lineHeight: 1.2, flexShrink: 0 };
 
   return h('div', {
-    className: 'modal-overlay',
-    style: { ...S.modalOverlay, background: 'rgba(2, 6, 23, 0.88)', cursor: 'default', alignItems: 'flex-start', paddingTop: 18 },
-    onClick: (e) => e.target === e.currentTarget && onClose()
+    className: 'no-print lightbox-float',
+    role: 'dialog', 'aria-label': '照片檢視',
+    style: { position: 'fixed', left: rect.x, top: rect.y, width: rect.w, height: rect.h, zIndex: 350,
+      display: 'flex', flexDirection: 'column', background: 'rgba(15, 23, 42, 0.97)', border: '1px solid #334155',
+      borderRadius: 12, boxShadow: '0 18px 48px rgba(0,0,0,0.45)', overflow: 'hidden' }
   },
-    list.length > 1 && h('button', {
-      onClick: (e) => { e.stopPropagation(); goPrev(); },
-      title: '上一張 (←)',
-      style: { position: 'fixed', left: 16, top: '50%', transform: 'translateY(-50%)', zIndex: 120, width: 42, height: 42, borderRadius: '50%', background: 'rgba(255,255,255,.16)', color: '#fff', border: '1px solid rgba(255,255,255,.2)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }
-    }, h(Icon, { name: 'chevronLeft', size: 22 })),
-    list.length > 1 && h('button', {
-      onClick: (e) => { e.stopPropagation(); goNext(); },
-      title: '下一張 (→)',
-      style: { position: 'fixed', right: 16, top: '50%', transform: 'translateY(-50%)', zIndex: 120, width: 42, height: 42, borderRadius: '50%', background: 'rgba(255,255,255,.16)', color: '#fff', border: '1px solid rgba(255,255,255,.2)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }
-    }, h(Icon, { name: 'chevronRight', size: 22 })),
-    h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%', maxWidth: '98vw', margin: '0 auto' } },
-      h('div', { style: { display: 'flex', gap: 6, marginBottom: 12, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' } },
-        list.length > 1 && h('span', { className: 'tabular', style: { color: '#e2e8f0', fontSize: 12.5, fontWeight: 600, background: 'rgba(255,255,255,.12)', padding: '6px 10px', borderRadius: 8 } }, `${curIdx + 1} / ${list.length}`),
-        h('button', { onClick: () => changeZoom(-0.25), style: btnStyle }, '−'),
-        h('span', { className: 'tabular', style: { color: '#fff', fontSize: 12.5, minWidth: 44, textAlign: 'center', userSelect: 'none' } }, `${Math.round(zoom * 100)}%`),
-        h('button', { onClick: () => changeZoom(0.25), style: btnStyle }, '+'),
-        h('button', { onClick: () => setZoom(1), style: { ...btnStyle, fontSize: 12, opacity: 0.85 } }, '重置'),
-        onAnnotateIndex && h('button', { onClick: () => onAnnotateIndex(curIdx), style: { ...btnStyle, background: 'rgba(20,184,166,.32)', borderColor: 'rgba(45,212,191,.4)' } }, h(Icon, { name: 'brush', size: 14 }), '標註'),
-        h('button', { onClick: downloadCur, style: btnStyle, title: '下載圖片' }, h(Icon, { name: 'download', size: 14 }), '下載'),
-        h('button', { onClick: onClose, style: btnStyle }, h(Icon, { name: 'x', size: 14 }), '關閉')
-      ),
-      h('div', {
-        ref: containerRef,
-        style: { overflow: 'auto', maxWidth: '94vw', maxHeight: '78vh', borderRadius: 10 },
-        onTouchStart: (e) => {
-          if (e.touches.length === 2) {
-            pinchDist.current = Math.hypot(
-              e.touches[0].clientX - e.touches[1].clientX,
-              e.touches[0].clientY - e.touches[1].clientY
-            );
-            swipeStart.current = null;
-          } else if (e.touches.length === 1) {
-            swipeStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-          } else {
-            swipeStart.current = null;
-          }
-        },
-        onTouchEnd: (e) => {
-          pinchDist.current = null;
-          if (swipeStart.current && zoom <= 1.05) {
-            const t = e.changedTouches && e.changedTouches[0];
-            if (t) {
-              const dx = t.clientX - swipeStart.current.x;
-              const dy = t.clientY - swipeStart.current.y;
-              if (dy > 80 && dy > Math.abs(dx) * 1.5) onClose();
-              else if (list.length > 1 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-                if (dx > 0) goPrev(); else goNext();
-              }
+    // 標題列：拖曳移動視窗
+    h('div', {
+      onPointerDown: startDrag('move'),
+      title: '拖曳移動視窗',
+      style: { display: 'flex', gap: 4, alignItems: 'center', padding: '6px 8px', cursor: 'move', touchAction: 'none', userSelect: 'none',
+        borderBottom: '1px solid rgba(255,255,255,.08)', overflowX: 'auto', flexShrink: 0 }
+    },
+      list.length > 1 && h('button', { onClick: goPrev, style: btnStyle, title: '上一張' }, h(Icon, { name: 'chevronLeft', size: 14 })),
+      list.length > 1 && h('span', { className: 'tabular', style: { color: '#e2e8f0', fontSize: 12, fontWeight: 600, padding: '0 2px', flexShrink: 0 } }, `${curIdx + 1} / ${list.length}`),
+      list.length > 1 && h('button', { onClick: goNext, style: btnStyle, title: '下一張' }, h(Icon, { name: 'chevronRight', size: 14 })),
+      h('div', { style: { flex: 1, minWidth: 6 } }),
+      h('button', { onClick: () => changeZoom(-0.25), style: btnStyle, title: '縮小' }, '−'),
+      h('span', { className: 'tabular', style: { color: '#fff', fontSize: 12, minWidth: 38, textAlign: 'center', flexShrink: 0 } }, `${Math.round(zoom * 100)}%`),
+      h('button', { onClick: () => changeZoom(0.25), style: btnStyle, title: '放大' }, '+'),
+      h('button', { onClick: () => setZoom(1), style: { ...btnStyle, opacity: 0.85 }, title: '重置縮放' }, '重置'),
+      onAnnotateIndex && h('button', { onClick: () => onAnnotateIndex(curIdx), style: { ...btnStyle, background: 'rgba(20,184,166,.32)', borderColor: 'rgba(45,212,191,.4)' }, title: '標註' }, h(Icon, { name: 'brush', size: 13 })),
+      h('button', { onClick: downloadCur, style: btnStyle, title: '下載圖片' }, h(Icon, { name: 'download', size: 13 })),
+      h('button', { onClick: onClose, style: btnStyle, title: '關閉 (Esc)' }, h(Icon, { name: 'x', size: 13 }))
+    ),
+    h('div', {
+      ref: containerRef,
+      style: { flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', alignItems: zoom > 1 ? 'flex-start' : 'center', justifyContent: zoom > 1 ? 'flex-start' : 'center', padding: 2 },
+      onTouchStart: (e) => {
+        if (e.touches.length === 2) {
+          pinchDist.current = Math.hypot(
+            e.touches[0].clientX - e.touches[1].clientX,
+            e.touches[0].clientY - e.touches[1].clientY
+          );
+          swipeStart.current = null;
+        } else if (e.touches.length === 1) {
+          swipeStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        } else {
+          swipeStart.current = null;
+        }
+      },
+      onTouchEnd: (e) => {
+        pinchDist.current = null;
+        if (swipeStart.current && zoom <= 1.05 && list.length > 1) {
+          const t = e.changedTouches && e.changedTouches[0];
+          if (t) {
+            const dx = t.clientX - swipeStart.current.x;
+            const dy = t.clientY - swipeStart.current.y;
+            if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+              if (dx > 0) goPrev(); else goNext();
             }
           }
-          swipeStart.current = null;
-        },
+        }
+        swipeStart.current = null;
       },
-        h('canvas', { ref: canvasRef, style: {
-          display: 'block', borderRadius: 10,
-          width: baseDims.w * zoom || undefined,
-          height: baseDims.h * zoom || undefined,
-          cursor: zoom > 1 ? 'grab' : 'zoom-in'
-        } })
-      ),
-      h('div', { style: { color: 'rgba(255,255,255,0.45)', fontSize: 11.5, marginTop: 10, textAlign: 'center' } },
-        list.length > 1 ? '滾輪縮放 · ← → 切換照片 · Esc 關閉' : '滾輪縮放 · 雙指捏合放大 · Esc 關閉')
-    )
+    },
+      h('canvas', { ref: canvasRef, style: {
+        display: 'block', borderRadius: 6, flexShrink: 0,
+        width: baseDims.w * zoom || undefined,
+        height: baseDims.h * zoom || undefined,
+      } })
+    ),
+    // 右下角：拖曳調整視窗大小
+    h('div', {
+      onPointerDown: startDrag('resize'),
+      title: '拖曳調整大小',
+      style: { position: 'absolute', right: 0, bottom: 0, width: 18, height: 18, zIndex: 2, cursor: 'nwse-resize', touchAction: 'none',
+        background: 'linear-gradient(135deg, transparent 50%, rgba(255,255,255,.35) 50%, rgba(255,255,255,.35) 60%, transparent 60%, transparent 70%, rgba(255,255,255,.35) 70%, rgba(255,255,255,.35) 80%, transparent 80%)' }
+    })
   );
 }
 
@@ -8366,6 +8439,13 @@ function App() {
           h('button', { style: btnStyle, title: '向左旋轉', onClick: () => rotateInlineImg(selImg.imgId, 270) }, h(Icon, { name: 'rotateCcw', size: 13 })),
           h('button', { style: btnStyle, title: '向右旋轉', onClick: () => rotateInlineImg(selImg.imgId, 90) }, h(Icon, { name: 'rotateCw', size: 13 })),
           sep,
+          h('button', { style: btnStyle, title: '浮動視窗檢視（可邊看邊寫筆記）',
+            onClick: () => {
+              const img = bodyRef.current?.querySelector(`img[data-inline="${selImg.imgId}"]`);
+              let strokes = [];
+              try { strokes = JSON.parse(img?.dataset.strokes || '[]'); } catch {}
+              setLightbox({ url: img?.dataset.original || selImg.src, strokes });
+            } }, h(Icon, { name: 'search', size: 13 }), '檢視'),
           h('button', { style: { ...btnStyle, color: '#2dd4bf', fontWeight: 600 },
             onClick: () => {
               const img = bodyRef.current?.querySelector(`img[data-inline="${selImg.imgId}"]`);
