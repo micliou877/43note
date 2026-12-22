@@ -396,6 +396,27 @@
     color: #0f172a; margin: 0 0 12px; padding: 0; letter-spacing: -0.015em;
   }
   .a4-sheet.is-a4 .a4-print-title { display: block; }
+  .a4-title-wrap {
+    display: none; margin: 0 0 12px;
+  }
+  .a4-sheet.is-a4 .a4-title-wrap { display: grid; }
+  .a4-title-wrap::after {
+    content: attr(data-replicated-value) " ";
+    white-space: pre-wrap; word-break: break-word; visibility: hidden;
+    grid-area: 1 / 1 / 2 / 2;
+    font-family: inherit; font-size: 22px; font-weight: 700; line-height: 1.35;
+    letter-spacing: -0.015em; padding: 0; margin: 0;
+  }
+  .a4-title-wrap > textarea.a4-print-title {
+    display: block; grid-area: 1 / 1 / 2 / 2;
+    width: 100%; resize: none; overflow: hidden;
+    border: none; outline: none; background: transparent;
+    font-family: inherit; font-size: 22px; font-weight: 700; line-height: 1.35;
+    color: #0f172a; letter-spacing: -0.015em; padding: 0; margin: 0;
+    box-sizing: border-box;
+  }
+  .a4-title-wrap > textarea.a4-print-title::placeholder { color: #94a3b8; font-weight: 600; }
+  .a4-print-title-only { display: none; }
   .a4-page-guide {
     position: absolute; left: 0; right: 0; pointer-events: none; z-index: 6;
     border-top: 1.5px dashed rgba(13, 148, 136, 0.45);
@@ -421,7 +442,7 @@
   @media print {
     .note-body, .note-body * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; }
     aside, section, .resize-handle, .no-print, .toast-stack, .dropdown-menu, .a4-page-guide, .a4-manual-badge { display: none !important; }
-    .a4-print-title { display: block !important; font-size: 22px !important; font-weight: 700 !important; line-height: 1.35 !important; color: #0f172a !important; margin: 0 0 12px !important; padding: 0 !important; }
+    .a4-print-title, .a4-print-title-only { display: block !important; font-size: 22px !important; font-weight: 700 !important; line-height: 1.35 !important; color: #0f172a !important; margin: 0 0 12px !important; padding: 0 !important; }
     html, body { height: auto !important; background: white !important; color: #1f2937 !important; margin: 0 !important; padding: 0 !important; }
     #root > div { height: auto !important; overflow: visible !important; display: block !important; background: white !important; }
     main, main.mobile-full-width { overflow: visible !important; height: auto !important; flex: none !important; display: block !important; width: 100% !important; max-width: none !important; background: white !important; }
@@ -497,7 +518,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/22 09:43";
+const BUILD_TIME = "2026/12/22 09:52";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -3536,12 +3557,16 @@ function App() {
     isDirty.current = false;
     setSaveStatus('idle');
     try {
+      // 新建立的筆記給予比目前列表中最小 sortOrder 更小的值，確保一律排在最上方（釘選筆記正下方）
+      const minSort = notes.reduce((min, n) => (!n.deleted && typeof n.sortOrder === 'number' ? Math.min(min, n.sortOrder) : min), Infinity);
+      const nextSortOrder = Number.isFinite(minSort) ? minSort - 1000 : -Date.now();
       const newNote = {
-        projectId: activeProject.id, title: "", body: "", images: [], deleted: false, pinned: false, sortOrder: Date.now(),
+        projectId: activeProject.id, title: "", body: "", images: [], deleted: false, pinned: false, sortOrder: nextSortOrder,
         created: serverTimestamp(), updated: serverTimestamp(),
       };
       const docRef = await addDoc(collection(db, `users/${user.uid}/notes`), newNote);
       setActiveNote({ id: docRef.id, ...newNote });
+      if (taskListRef.current) taskListRef.current.scrollTop = 0;
       setMobileView('editor'); // 新增筆記後，手機自動切到編輯畫面
     } catch (err) { notify("新增筆記失敗：" + err.message, 'error', 4000); }
   };
@@ -8118,7 +8143,32 @@ function App() {
                       style: { top: `${g.y}px` }
                     }, h('span', null, `第 ${g.from} 頁結束 · 第 ${g.to} 頁開始`))
               ),
-              h('h1', { className: 'a4-print-title' }, activeNote.title || '未命名筆記'),
+              readMode
+                ? h('h1', { className: 'a4-print-title' }, activeNote.title || '未命名筆記')
+                : h(React.Fragment, null,
+                    h('div', {
+                      className: 'a4-title-wrap no-print',
+                      'data-replicated-value': activeNote.title || '無標題筆記'
+                    },
+                      h('textarea', {
+                        className: 'a4-print-title no-focus-ring',
+                        rows: 1,
+                        value: activeNote.title || '',
+                        placeholder: '無標題筆記',
+                        onChange: (e) => {
+                          unwrapSearchJumpHighlightsInDom(bodyRef.current);
+                          updateNoteFields({ title: e.target.value.replace(/\r?\n/g, '') });
+                        },
+                        onKeyDown: (e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                            e.preventDefault();
+                            bodyRef.current?.focus();
+                          }
+                        }
+                      })
+                    ),
+                    h('h1', { className: 'a4-print-title-only' }, activeNote.title || '未命名筆記')
+                  ),
               h('div', {
                 ref: bodyRef,
                 contentEditable: !readMode,
