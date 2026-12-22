@@ -518,7 +518,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/22 09:52";
+const BUILD_TIME = "2026/12/22 18:02";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -3670,6 +3670,7 @@ function App() {
   const closePdfReadyModal = () => {
     setPdfReadyModal(prev => {
       if (prev?.url) URL.revokeObjectURL(prev.url);
+      if (Array.isArray(prev?.pages)) prev.pages.forEach(p => { if (p?.url) URL.revokeObjectURL(p.url); });
       return null;
     });
   };
@@ -3896,70 +3897,15 @@ function App() {
 
       const isMobile = window.innerWidth <= 768 || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
       const safeTitle = (activeNote.title || '未命名筆記').replace(/[\\/:*?"<>|]/g, '_');
-
-      // 分支 1：一鍵複製 A4 排版圖片（電腦版直接複製到剪貼簿 Ctrl+V 貼 LINE；手機版叫出原生分享）
-      if (mode === 'copy-image') {
-        const imgScale = Math.min(isMobile ? 1.6 : 2, Math.max(1, 8800 / Math.max(1, totalH)));
-        const rawCanvas = await html2canvas(stage, {
-          x: 0,
-          y: 0,
-          width: CONTENT_W_PX,
-          height: totalH,
-          windowWidth: 1200,
-          scrollX: 0,
-          scrollY: 0,
-          scale: imgScale,
-          backgroundColor: '#ffffff',
-          useCORS: true,
-          logging: false,
-        });
-        const pad = Math.round(32 * imgScale);
-        const outCanvas = document.createElement('canvas');
-        outCanvas.width = rawCanvas.width + pad * 2;
-        outCanvas.height = rawCanvas.height + pad * 2;
-        const ctx = outCanvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, outCanvas.width, outCanvas.height);
-        ctx.drawImage(rawCanvas, pad, pad);
-        rawCanvas.width = 0; rawCanvas.height = 0;
-        const pngBlob = await new Promise((res, rej) =>
-          outCanvas.toBlob(b => b ? res(b) : rej(new Error('圖片編碼失敗')), 'image/png')
-        );
-        outCanvas.width = 0; outCanvas.height = 0;
-        const pngName = `${safeTitle}.png`;
-        const pngFile = new File([pngBlob], pngName, { type: 'image/png' });
-
-        if (isMobile && navigator.canShare && navigator.canShare({ files: [pngFile] })) {
-          try {
-            await navigator.share({ files: [pngFile], title: activeNote.title || '未命名筆記' });
-            notify('已分享排版圖片', 'success', 2400);
-            return;
-          } catch (err) {
-            if (err?.name === 'AbortError') return;
-          }
-        }
-        if (!isMobile && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-          try {
-            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
-            notify('已複製排版圖片！切到 LINE 按 Ctrl+V 即可直接貼上', 'success', 4200);
-            return;
-          } catch {}
-        }
-        const url = URL.createObjectURL(pngBlob);
-        setPdfReadyModal({ kind: 'image', file: pngFile, blob: pngBlob, url, filename: pngName });
-        return;
-      }
-
-      const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true });
       const renderScale = isMobile ? 1.6 : 2;
-      let pageCount = 0;
 
+      // 共用 A4 分頁切片計算（與 PDF 1:1 相同，避免文字／表格列／圖片從中間被腰斬）
+      const pageSlices = [];
       for (const [sStart, sEnd] of segments) {
         let curY = sStart;
         let guard = 0;
         while (curY < sEnd - 2 && guard++ < 80) {
           let nextY = Math.min(sEnd, curY + PAGE_H_PX);
-          // 避免把一行文字或一張圖片從正中間切開：若剛好跨到邊界就退到該元素頂端換頁
           if (nextY < sEnd) {
             let adjusted = nextY;
             for (const b of atomicBlocks) {
@@ -3969,13 +3915,24 @@ function App() {
             }
             if (adjusted > curY + 40) nextY = adjusted;
           }
-          const sliceH = Math.max(1, Math.ceil(nextY - curY));
-          // windowWidth 固定設為 1200（桌面寬度），確保手機端不會套用到 @media (max-width: 768px) 的樣式
-          const canvas = await html2canvas(stage, {
+          pageSlices.push({ y: curY, h: Math.max(1, Math.ceil(nextY - curY)) });
+          curY = nextY;
+        }
+      }
+
+      // 分支 1：依標準 A4 紙張（210×297mm）逐頁裁切為清晰 PNG（單頁直接複製貼 LINE；多頁開分頁複製／一次下載視窗）
+      if (mode === 'copy-image') {
+        const a4W = Math.round(PAGE_W_MM * MM_TO_PX * renderScale);
+        const a4H = Math.round(PAGE_H_MM * MM_TO_PX * renderScale);
+        const marginPx = Math.round(MARGIN_MM * MM_TO_PX * renderScale);
+        const pages = [];
+        for (let i = 0; i < pageSlices.length; i++) {
+          const sl = pageSlices[i];
+          const rawCanvas = await html2canvas(stage, {
             x: 0,
-            y: curY,
+            y: sl.y,
             width: CONTENT_W_PX,
-            height: sliceH,
+            height: sl.h,
             windowWidth: 1200,
             scrollX: 0,
             scrollY: 0,
@@ -3984,16 +3941,85 @@ function App() {
             useCORS: true,
             logging: false,
           });
-          if (pageCount > 0) pdf.addPage('a4', 'p');
-          pageCount++;
-          const imgH_mm = Math.min(CONTENT_H_MM, sliceH * (CONTENT_W_MM / CONTENT_W_PX));
-          const jpg = canvas.toDataURL('image/jpeg', 0.92);
-          pdf.addImage(jpg, 'JPEG', MARGIN_MM, MARGIN_MM, CONTENT_W_MM, imgH_mm, undefined, 'FAST');
-          // 立即釋放畫布記憶體（iOS WebKit 關鍵）
-          canvas.width = 0;
-          canvas.height = 0;
-          curY = nextY;
+          const pageCanvas = document.createElement('canvas');
+          pageCanvas.width = a4W;
+          pageCanvas.height = a4H;
+          const ctx = pageCanvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, a4W, a4H);
+          const drawW = Math.min(a4W - marginPx * 2, rawCanvas.width);
+          const drawH = Math.min(a4H - marginPx * 2, rawCanvas.height);
+          ctx.drawImage(rawCanvas, 0, 0, rawCanvas.width, rawCanvas.height, marginPx, marginPx, drawW, drawH);
+          rawCanvas.width = 0; rawCanvas.height = 0;
+          const pngBlob = await new Promise((res, rej) =>
+            pageCanvas.toBlob(b => b ? res(b) : rej(new Error('圖片編碼失敗')), 'image/png')
+          );
+          pageCanvas.width = 0; pageCanvas.height = 0;
+          const pngName = pageSlices.length === 1 ? `${safeTitle}.png` : `${safeTitle}_第${i + 1}頁.png`;
+          const pngFile = new File([pngBlob], pngName, { type: 'image/png' });
+          pages.push({ pageNum: i + 1, blob: pngBlob, file: pngFile, filename: pngName, url: URL.createObjectURL(pngBlob) });
         }
+
+        const allFiles = pages.map(p => p.file);
+        if (isMobile && navigator.canShare && navigator.canShare({ files: allFiles })) {
+          try {
+            await navigator.share({ files: allFiles, title: activeNote.title || '未命名筆記' });
+            pages.forEach(p => URL.revokeObjectURL(p.url));
+            notify(`已分享 A4 排版圖片（共 ${pages.length} 頁）`, 'success', 2600);
+            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') {
+              pages.forEach(p => URL.revokeObjectURL(p.url));
+              return;
+            }
+          }
+        }
+        if (!isMobile && pages.length === 1 && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pages[0].blob })]);
+            URL.revokeObjectURL(pages[0].url);
+            notify('已複製 A4 排版圖片！切到 LINE 按 Ctrl+V 即可直接貼上', 'success', 4200);
+            return;
+          } catch {}
+        }
+        let copiedPages = [];
+        if (!isMobile && pages.length > 1 && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pages[0].blob })]);
+            copiedPages = [0];
+            notify(`已裁成 ${pages.length} 張 A4 圖片，第 1 頁已自動複製！貼到 LINE 後點下一頁即可`, 'success', 4500);
+          } catch {}
+        }
+        setPdfReadyModal({ kind: 'images', pages, copiedPages, filename: `${safeTitle}.png`, pageCount: pages.length });
+        return;
+      }
+
+      const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true });
+      let pageCount = 0;
+
+      for (const sl of pageSlices) {
+        // windowWidth 固定設為 1200（桌面寬度），確保手機端不會套用到 @media (max-width: 768px) 的樣式
+        const canvas = await html2canvas(stage, {
+          x: 0,
+          y: sl.y,
+          width: CONTENT_W_PX,
+          height: sl.h,
+          windowWidth: 1200,
+          scrollX: 0,
+          scrollY: 0,
+          scale: renderScale,
+          backgroundColor: '#ffffff',
+          useCORS: true,
+          logging: false,
+        });
+        if (pageCount > 0) pdf.addPage('a4', 'p');
+        pageCount++;
+        const imgH_mm = Math.min(CONTENT_H_MM, sl.h * (CONTENT_W_MM / CONTENT_W_PX));
+        const jpg = canvas.toDataURL('image/jpeg', 0.92);
+        pdf.addImage(jpg, 'JPEG', MARGIN_MM, MARGIN_MM, CONTENT_W_MM, imgH_mm, undefined, 'FAST');
+        // 立即釋放畫布記憶體（iOS WebKit 關鍵）
+        canvas.width = 0;
+        canvas.height = 0;
       }
 
       const blob = pdf.output('blob');
@@ -6599,25 +6625,74 @@ function App() {
       style: { ...S.modalOverlay, zIndex: 750 },
       onClick: (e) => e.target === e.currentTarget && closePdfReadyModal()
     },
-      h('div', { className: 'modal-card', style: { ...S.modalCard, maxWidth: 380 } },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 } },
+      h('div', { className: 'modal-card', style: { ...S.modalCard, maxWidth: pdfReadyModal.kind === 'images' && pdfReadyModal.pages?.length > 1 ? 560 : 380, maxHeight: '88vh', display: 'flex', flexDirection: 'column' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexShrink: 0 } },
           h('h3', { style: { ...S.modalTitle, margin: 0 } },
             pdfReadyModal.kind === 'line-pdf'
               ? [h(Icon, { key: 'ic', name: 'message', size: 17, color: '#06C755' }), 'PDF 已準備好傳送至 LINE']
-              : pdfReadyModal.kind === 'image'
-              ? [h(Icon, { key: 'ic', name: 'image', size: 17, color: '#06C755' }), '排版圖片已產生']
+              : pdfReadyModal.kind === 'images'
+              ? [h(Icon, { key: 'ic', name: 'image', size: 17, color: '#06C755' }), `A4 排版圖片（共 ${pdfReadyModal.pageCount} 頁）`]
               : [h(Icon, { key: 'ic', name: 'printer', size: 17, color: 'var(--accent)' }), 'PDF 已產生']
           ),
           h('button', { className: 'btn-icon', onClick: closePdfReadyModal, title: '關閉' }, h(Icon, { name: 'x', size: 16 }))
         ),
-        h('p', { className: 'tabular', style: { ...S.modalSub, marginBottom: 12, wordBreak: 'break-all' } },
-          pdfReadyModal.pageCount
-            ? `${pdfReadyModal.filename}（共 ${pdfReadyModal.pageCount} 頁）`
-            : pdfReadyModal.filename),
-        pdfReadyModal.kind === 'image' && h('div', {
-          style: { marginBottom: 12, borderRadius: 8, border: '1px solid var(--border)', overflow: 'hidden', maxHeight: 220, overflowY: 'auto', background: '#fff' }
-        }, h('img', { src: pdfReadyModal.url, alt: pdfReadyModal.filename, style: { width: '100%', height: 'auto', display: 'block' } })),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+        h('p', { className: 'tabular', style: { ...S.modalSub, marginBottom: 10, wordBreak: 'break-all', flexShrink: 0 } },
+          pdfReadyModal.kind === 'images'
+            ? (pdfReadyModal.pageCount > 1
+                ? '已依標準 A4 大小逐頁裁切，畫質清晰不壓縮。點每頁「複製」切到 LINE 按 Ctrl+V 即可依序貼上，或直接下載全部圖片。'
+                : `${pdfReadyModal.filename}（標準 A4 比例）`)
+            : pdfReadyModal.pageCount
+              ? `${pdfReadyModal.filename}（共 ${pdfReadyModal.pageCount} 頁）`
+              : pdfReadyModal.filename),
+        pdfReadyModal.kind === 'images' && h('div', {
+          style: {
+            display: 'grid',
+            gridTemplateColumns: pdfReadyModal.pages.length > 1 ? 'repeat(auto-fill, minmax(220px, 1fr))' : '1fr',
+            gap: 10, overflowY: 'auto', marginBottom: 12, paddingRight: 2, flex: 1, minHeight: 0
+          }
+        },
+          ...pdfReadyModal.pages.map((pg, idx) => {
+            const isCopied = (pdfReadyModal.copiedPages || []).includes(idx);
+            return h('div', {
+              key: pg.filename,
+              style: {
+                border: isCopied ? '1.5px solid #06C755' : '1px solid var(--border)',
+                borderRadius: 10, padding: 8, background: 'var(--bg-subtle)',
+                display: 'flex', flexDirection: 'column', gap: 6
+              }
+            },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' } },
+                h('span', null, `第 ${pg.pageNum} 頁 / 共 ${pdfReadyModal.pageCount} 頁`),
+                isCopied && h('span', { style: { fontSize: 11, color: '#06C755', fontWeight: 700 } }, '✓ 已複製')
+              ),
+              h('div', { style: { borderRadius: 6, overflow: 'hidden', border: '1px solid var(--border)', background: '#fff', aspectRatio: '210 / 297' } },
+                h('img', { src: pg.url, alt: pg.filename, style: { width: '100%', height: '100%', objectFit: 'contain', display: 'block' } })
+              ),
+              h('div', { style: { display: 'flex', gap: 6 } },
+                navigator.clipboard?.write && typeof ClipboardItem !== 'undefined' && h('button', {
+                  className: 'btn-primary',
+                  style: { ...S.primaryBtn, flex: 1, padding: '6px 8px', fontSize: 12, background: isCopied ? 'var(--success)' : '#06C755', borderColor: isCopied ? 'var(--success)' : '#06C755' },
+                  onClick: async () => {
+                    try {
+                      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pg.blob })]);
+                      setPdfReadyModal(prev => prev ? { ...prev, copiedPages: Array.from(new Set([...(prev.copiedPages || []), idx])) } : prev);
+                      notify(`已複製第 ${pg.pageNum} 頁！切到 LINE 按 Ctrl+V 即可貼上`, 'success', 3200);
+                    } catch (err) {
+                      notify('複製圖片失敗：' + (err?.message || err), 'error', 3500);
+                    }
+                  }
+                }, h(Icon, { name: isCopied ? 'check' : 'copy', size: 13 }), isCopied ? `再複製第 ${pg.pageNum} 頁` : `複製第 ${pg.pageNum} 頁`),
+                h('a', {
+                  href: pg.url, download: pg.filename,
+                  className: 'btn-ghost',
+                  title: `下載第 ${pg.pageNum} 頁 PNG`,
+                  style: { ...S.ghostBtn, padding: '6px 8px', fontSize: 12, textDecoration: 'none' }
+                }, h(Icon, { name: 'download', size: 13 }))
+              )
+            );
+          })
+        ),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 } },
           pdfReadyModal.kind === 'line-pdf' && h('a', {
             href: pdfReadyModal.lineShareUrl,
             target: '_blank',
@@ -6638,20 +6713,36 @@ function App() {
               }
             }
           }, h(Icon, { name: 'copy', size: 15 }), '複製 PDF 連結（貼到電腦版 LINE）'),
-          pdfReadyModal.kind === 'image' && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined' && h('button', {
-            className: 'btn-primary',
-            style: { ...S.primaryBtn, width: '100%', padding: '11px 14px', background: '#06C755', borderColor: '#06C755' },
-            onClick: async () => {
-              try {
-                await navigator.clipboard.write([new ClipboardItem({ 'image/png': pdfReadyModal.blob })]);
-                notify('已複製排版圖片！切到 LINE 按 Ctrl+V 即可貼上', 'success', 4000);
-                closePdfReadyModal();
-              } catch (err) {
-                notify('複製圖片失敗：' + (err?.message || err), 'error', 3500);
+          pdfReadyModal.kind === 'images' && (() => {
+            const allFiles = pdfReadyModal.pages.map(p => p.file);
+            return navigator.canShare && navigator.canShare({ files: allFiles }) && h('button', {
+              className: 'btn-primary',
+              style: { ...S.primaryBtn, width: '100%', padding: '10px 14px', background: '#06C755', borderColor: '#06C755' },
+              onClick: async () => {
+                try {
+                  await navigator.share({ files: allFiles, title: activeNote?.title || '未命名筆記' });
+                  closePdfReadyModal();
+                } catch (err) {
+                  if (err?.name !== 'AbortError') notify('分享失敗：' + (err?.message || err), 'error', 3500);
+                }
               }
+            }, h(Icon, { name: 'upload', size: 15 }), `一次分享全部 ${pdfReadyModal.pageCount} 張到 LINE`);
+          })(),
+          pdfReadyModal.kind === 'images' && h('button', {
+            className: 'btn-ghost',
+            style: { ...S.ghostBtn, width: '100%', padding: '9px 14px' },
+            onClick: () => {
+              pdfReadyModal.pages.forEach((pg, i) => {
+                setTimeout(() => {
+                  const a = document.createElement('a');
+                  a.href = pg.url; a.download = pg.filename;
+                  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                }, i * 180);
+              });
+              notify(`開始下載全部 ${pdfReadyModal.pageCount} 張 A4 PNG 圖片`, 'success', 2800);
             }
-          }, h(Icon, { name: 'copy', size: 15 }), '複製圖片到剪貼簿（貼到 LINE）'),
-          (navigator.canShare && pdfReadyModal.file && navigator.canShare({ files: [pdfReadyModal.file] })) && h('button', {
+          }, h(Icon, { name: 'download', size: 15 }), pdfReadyModal.pageCount > 1 ? `下載全部 ${pdfReadyModal.pageCount} 張 A4 圖片（可一次拖進 LINE）` : '下載 A4 PNG 圖片'),
+          pdfReadyModal.kind !== 'images' && (navigator.canShare && pdfReadyModal.file && navigator.canShare({ files: [pdfReadyModal.file] })) && h('button', {
             className: pdfReadyModal.kind === 'pdf' || !pdfReadyModal.kind ? 'btn-primary' : 'btn-ghost',
             style: { ...(pdfReadyModal.kind === 'pdf' || !pdfReadyModal.kind ? S.primaryBtn : S.ghostBtn), width: '100%', padding: '10px 14px' },
             onClick: async () => {
@@ -6662,15 +6753,15 @@ function App() {
                 if (err?.name !== 'AbortError') notify('分享失敗：' + (err?.message || err), 'error', 3500);
               }
             }
-          }, h(Icon, { name: 'upload', size: 15 }), pdfReadyModal.kind === 'image' ? '分享圖片 / 傳 LINE' : '分享 / 存到檔案 / 傳 LINE'),
-          h('a', {
+          }, h(Icon, { name: 'upload', size: 15 }), '分享 / 存到檔案 / 傳 LINE'),
+          pdfReadyModal.kind !== 'images' && h('a', {
             href: pdfReadyModal.url,
             download: pdfReadyModal.filename,
             target: '_blank',
             rel: 'noopener',
             className: 'btn-ghost',
             style: { ...S.ghostBtn, width: '100%', padding: '10px 14px', textDecoration: 'none', boxSizing: 'border-box' }
-          }, h(Icon, { name: 'download', size: 15 }), pdfReadyModal.kind === 'image' ? '下載 PNG 圖片' : '直接開啟 / 下載 PDF'),
+          }, h(Icon, { name: 'download', size: 15 }), '直接開啟 / 下載 PDF'),
           pdfReadyModal.kind === 'line-pdf' && h('div', { style: { fontSize: 11, color: 'var(--text-faint)', textAlign: 'center', marginTop: 2 } },
             '提醒：擁有此連結的人皆可檢視該份 PDF。'),
           h('button', {
