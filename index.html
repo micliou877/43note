@@ -518,7 +518,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/22 18:02";
+const BUILD_TIME = "2026/12/22 20:09";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -800,6 +800,28 @@ function healBlockWrappingBgSpansHtml(html) {
     bad.parentNode.replaceChild(frag, bad);
   }
   return changed ? tmp.innerHTML : html;
+}
+
+// 補齊編輯區內缺少 data-inline 的 <img>（例如外部寫入或貼上的純 HTML 圖片）並去除重複 ID，
+// 讓所有內文圖片都能一致點擊選取、縮放、並排、自由定位、圖層排序、裁切、旋轉與標註。
+function normalizeInlineImgs(root) {
+  if (!root) return false;
+  const seen = new Set();
+  let changed = false;
+  root.querySelectorAll('img').forEach(img => {
+    const cur = img.dataset.inline;
+    if (!cur || seen.has(cur)) {
+      img.dataset.inline = uid();
+      changed = true;
+    }
+    seen.add(img.dataset.inline);
+  });
+  return changed;
+}
+function ensureInlineImg(el) {
+  if (!el || el.tagName !== 'IMG') return null;
+  if (!el.dataset.inline) el.dataset.inline = uid();
+  return el;
 }
 
 function toBodyHtml(body) {
@@ -3165,6 +3187,7 @@ function App() {
     highlightRangeRef.current = null;
     if (bodyRef.current) {
       bodyRef.current.innerHTML = toBodyHtml(activeNote?.body || '');
+      normalizeInlineImgs(bodyRef.current);
       // 舊筆記的自由擺放圖片（.img-free）可能還是用 px 記錄 left/top/width。
       // 列印時側欄會隱藏、note-body 寬度跟編輯時不同、文字也會重新換行，
       // px 位置在列印版面會整個跑掉，所以載入時偵測到就轉成相對百分比並存回去。
@@ -3622,6 +3645,7 @@ function App() {
     setCanBodyUndo(bodyUndoStack.current.length > 0);
     if (bodyRef.current) {
       bodyRef.current.innerHTML = prev;
+      normalizeInlineImgs(bodyRef.current);
       const range = document.createRange();
       const sel = window.getSelection();
       range.selectNodeContents(bodyRef.current);
@@ -5574,7 +5598,7 @@ function App() {
   // 因為列印時側欄會被隱藏、note-body 的實際寬度跟編輯時不同，文字也會重新換行，
   // 用 px 記錄的位置在列印版面裡會整個跑掉；用百分比才能讓圖片跟著容器縮放，位置維持相對一致。
   const startFreeImgDrag = (e) => {
-    let img = e.target.tagName === 'IMG' && e.target.dataset.inline ? e.target : null;
+    let img = ensureInlineImg(e.target);
     if (!img && e.button === 0 && !pointHitsText(e.clientX, e.clientY)) img = behindImgAt(e.clientX, e.clientY);
     if (!img || !img.classList.contains('img-free')) return;
     e.preventDefault();
@@ -8267,7 +8291,7 @@ function App() {
                 'data-placeholder': '在這裡寫工作記事…　拍照或匯入照片後，點照片即可在上面畫圖、標註。',
                 className: 'note-body' + (readMode ? ' note-body-readmode' : ''),
                 onMouseDown: startFreeImgDrag,
-                onContextMenu: (e) => { if (e.target.tagName === 'IMG' && e.target.dataset.inline) e.preventDefault(); },
+                onContextMenu: (e) => { if (ensureInlineImg(e.target)) e.preventDefault(); },
                 onClick: (e) => {
                   const mark = e.target.closest?.('.li-toggle-mark');
                   if (mark && mark.parentElement) {
@@ -8281,7 +8305,7 @@ function App() {
                     navigateToTaggedNote(tagEl.dataset.noteId, tagEl.dataset.projectId);
                     return;
                   }
-                  let img = e.target.tagName === 'IMG' && e.target.dataset.inline ? e.target : null;
+                  let img = ensureInlineImg(e.target);
                   if (!img && !pointHitsText(e.clientX, e.clientY)) img = behindImgAt(e.clientX, e.clientY);
                   if (img) selectInlineImg(img);
                   else clearSelImg();
@@ -8292,7 +8316,7 @@ function App() {
                 },
                 onDoubleClick: (e) => {
                   // 雙擊圖片直接開標註，跟單擊選取後再按「✏️ 標注」按鈕是同一套邏輯
-                  let img = e.target.tagName === 'IMG' && e.target.dataset.inline ? e.target : null;
+                  let img = ensureInlineImg(e.target);
                   if (!img && !pointHitsText(e.clientX, e.clientY)) img = behindImgAt(e.clientX, e.clientY);
                   if (!img) {
                     // 雙擊內容下方的空白處：自動換行到那一行，直接在那裡輸入
@@ -8307,7 +8331,7 @@ function App() {
                 },
                 onTouchStart: (e) => {
                   // 手機長按照片開全螢幕預覽（放大、可雙指縮放），跟單擊選取/雙擊標註是分開的手勢
-                  const img = e.target.tagName === 'IMG' && e.target.dataset.inline ? e.target : null;
+                  const img = ensureInlineImg(e.target);
                   if (!img || e.touches.length !== 1) {
                     clearTimeout(inlineImgLongPressTimer.current);
                     inlineImgLongPressTimer.current = null;
@@ -8453,6 +8477,7 @@ function App() {
                     tmp.innerHTML = pastedHtml;
                     const wrap = tmp.querySelector('[data-43note-copy]');
                     document.execCommand('insertHTML', false, wrap ? wrap.innerHTML : pastedHtml);
+                    normalizeInlineImgs(bodyRef.current);
                     updateNoteFields({ body: bodyRef.current?.innerHTML || '' });
                     return;
                   }
@@ -8659,6 +8684,7 @@ function App() {
       const toggleBorder = () => {
         const img = bodyRef.current?.querySelector(`img[data-inline="${selImg.imgId}"]`);
         if (!img) return;
+        if (img.style.border) img.style.border = '';
         img.classList.toggle('img-border');
         updateNoteFields({ body: bodyRef.current.innerHTML });
         setSelImg(s => s ? { ...s, rect: img.getBoundingClientRect() } : s);
