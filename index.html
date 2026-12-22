@@ -497,7 +497,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/18 10:29";
+const BUILD_TIME = "2026/12/22 09:43";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -528,6 +528,14 @@ const storage = getStorage(app);
 async function uploadImageBlob(path, blob) {
   const r = storageRef(storage, path);
   await uploadBytes(r, blob, { contentType: blob.type || 'image/jpeg' });
+  return getDownloadURL(r);
+}
+async function uploadPdfBlob(path, blob, filename) {
+  const r = storageRef(storage, path);
+  await uploadBytes(r, blob, {
+    contentType: 'application/pdf',
+    contentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(filename || 'note.pdf')}`
+  });
   return getDownloadURL(r);
 }
 function dataUrlToBlob(dataUrl) {
@@ -3640,23 +3648,29 @@ function App() {
       return null;
     });
   };
-  // 直接以「電腦版 A4 預覽（210×297mm、邊界 18mm、內容寬 174mm）」的 1:1 版面逐頁產生真正的 PDF 檔：
-  // - 手機與電腦匯出的斷行、字級、自由圖片座標、圖層前後順序、手動分頁完全一致
-  // - 解決 iOS 主畫面 PWA 無法喚起 window.print()，以及瀏覽器列印對話框邊界/縮放跑版的問題
-  const exportPdfFile = async () => {
+  // 直接以「電腦版 A4 預覽（210×297mm、邊界 18mm、內容寬 174mm）」的 1:1 版面輸出：
+  // - mode === 'pdf'        : 電腦直接下載 A4 PDF、手機叫出原生分享（可傳 LINE 實體 PDF 檔）
+  // - mode === 'line-pdf'   : 產生 A4 PDF（手機優先原生分享實體檔；電腦上傳 Storage 取得連結並提供開啟 LINE 選好友／複製連結）
+  // - mode === 'copy-image' : 產生含白邊的 A4 排版 PNG 圖片（電腦直接複製到剪貼簿 Ctrl+V 貼 LINE；手機叫出原生分享傳 LINE）
+  const exportPdfFile = async (mode = 'pdf') => {
     if (pdfExporting || !activeNote) return;
     setPdfExporting(true);
-    notify('正在產生 A4 PDF，請稍候…', 'info', 2500);
+    notify(
+      mode === 'copy-image' ? '正在產生 A4 排版圖片，請稍候…'
+      : mode === 'line-pdf' ? '正在產生 A4 PDF 並準備分享到 LINE，請稍候…'
+      : '正在產生 A4 PDF，請稍候…',
+      'info', 2500
+    );
     let stage = null;
     try {
       const [h2cMod, jspdfMod] = await Promise.all([
         import('https://esm.sh/html2canvas@1.4.1'),
-        import('https://esm.sh/jspdf@2.5.2'),
+        mode === 'copy-image' ? Promise.resolve(null) : import('https://esm.sh/jspdf@2.5.2'),
       ]);
       const html2canvas = h2cMod.default || h2cMod;
-      const jsPDF = jspdfMod.jsPDF || jspdfMod.default?.jsPDF || jspdfMod.default;
-      if (typeof html2canvas !== 'function' || typeof jsPDF !== 'function') {
-        throw new Error('PDF 元件載入失敗');
+      const jsPDF = jspdfMod ? (jspdfMod.jsPDF || jspdfMod.default?.jsPDF || jspdfMod.default) : null;
+      if (typeof html2canvas !== 'function' || (mode !== 'copy-image' && typeof jsPDF !== 'function')) {
+        throw new Error('匯出元件載入失敗');
       }
       if (document.fonts?.ready) {
         await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]);
@@ -3855,8 +3869,63 @@ function App() {
         })
         .filter(b => b.h > 4 && b.h < PAGE_H_PX * 0.85);
 
-      const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true });
       const isMobile = window.innerWidth <= 768 || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+      const safeTitle = (activeNote.title || '未命名筆記').replace(/[\\/:*?"<>|]/g, '_');
+
+      // 分支 1：一鍵複製 A4 排版圖片（電腦版直接複製到剪貼簿 Ctrl+V 貼 LINE；手機版叫出原生分享）
+      if (mode === 'copy-image') {
+        const imgScale = Math.min(isMobile ? 1.6 : 2, Math.max(1, 8800 / Math.max(1, totalH)));
+        const rawCanvas = await html2canvas(stage, {
+          x: 0,
+          y: 0,
+          width: CONTENT_W_PX,
+          height: totalH,
+          windowWidth: 1200,
+          scrollX: 0,
+          scrollY: 0,
+          scale: imgScale,
+          backgroundColor: '#ffffff',
+          useCORS: true,
+          logging: false,
+        });
+        const pad = Math.round(32 * imgScale);
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = rawCanvas.width + pad * 2;
+        outCanvas.height = rawCanvas.height + pad * 2;
+        const ctx = outCanvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+        ctx.drawImage(rawCanvas, pad, pad);
+        rawCanvas.width = 0; rawCanvas.height = 0;
+        const pngBlob = await new Promise((res, rej) =>
+          outCanvas.toBlob(b => b ? res(b) : rej(new Error('圖片編碼失敗')), 'image/png')
+        );
+        outCanvas.width = 0; outCanvas.height = 0;
+        const pngName = `${safeTitle}.png`;
+        const pngFile = new File([pngBlob], pngName, { type: 'image/png' });
+
+        if (isMobile && navigator.canShare && navigator.canShare({ files: [pngFile] })) {
+          try {
+            await navigator.share({ files: [pngFile], title: activeNote.title || '未命名筆記' });
+            notify('已分享排版圖片', 'success', 2400);
+            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') return;
+          }
+        }
+        if (!isMobile && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+            notify('已複製排版圖片！切到 LINE 按 Ctrl+V 即可直接貼上', 'success', 4200);
+            return;
+          } catch {}
+        }
+        const url = URL.createObjectURL(pngBlob);
+        setPdfReadyModal({ kind: 'image', file: pngFile, blob: pngBlob, url, filename: pngName });
+        return;
+      }
+
+      const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true });
       const renderScale = isMobile ? 1.6 : 2;
       let pageCount = 0;
 
@@ -3903,8 +3972,35 @@ function App() {
       }
 
       const blob = pdf.output('blob');
-      const safeTitle = (activeNote.title || '未命名筆記').replace(/[\\/:*?"<>|]/g, '_');
       const filename = `${safeTitle}.pdf`;
+      const file = new File([blob], filename, { type: 'application/pdf' });
+
+      // 分支 2：傳送 PDF 連結到 LINE（手機優先原生分享實體 PDF 檔；電腦上傳 Firebase Storage 取得下載連結並開 LINE 挑人）
+      if (mode === 'line-pdf') {
+        if (isMobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title: activeNote.title || '未命名筆記' });
+            notify(`已分享 A4 PDF（共 ${pageCount} 頁）`, 'success', 2400);
+            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') return;
+          }
+        }
+        const localUrl = URL.createObjectURL(blob);
+        try {
+          if (!user?.uid) throw new Error('尚未登入，無法產生分享連結');
+          const storagePath = `users/${user.uid}/notes/${activeNote.id}/shared/${uid()}.pdf`;
+          const shareUrl = await uploadPdfBlob(storagePath, blob, filename);
+          const shareText = `📄 ${filename}\n${shareUrl}`;
+          const lineShareUrl = `https://line.me/R/share?text=${encodeURIComponent(shareText)}`;
+          setPdfReadyModal({ kind: 'line-pdf', file, url: localUrl, filename, pageCount, shareUrl, shareText, lineShareUrl });
+          return;
+        } catch (upErr) {
+          notify('上傳 PDF 分享連結失敗（' + (upErr?.message || upErr) + '），改提供本機 PDF 下載', 'warning', 5000);
+          setPdfReadyModal({ kind: 'pdf', file, url: localUrl, filename, pageCount });
+          return;
+        }
+      }
 
       if (!isMobile) {
         // 電腦版直接下載 A4 PDF 檔案（與螢幕上 A4 預覽 1:1 完全一致）
@@ -3920,7 +4016,6 @@ function App() {
         return;
       }
 
-      const file = new File([blob], filename, { type: 'application/pdf' });
       // 手機版優先直接叫出原生分享面板（可一鍵傳 LINE、存到檔案、AirDrop、列印）
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         try {
@@ -3933,16 +4028,18 @@ function App() {
         }
       }
       const url = URL.createObjectURL(blob);
-      setPdfReadyModal({ file, url, filename, pageCount });
+      setPdfReadyModal({ kind: 'pdf', file, url, filename, pageCount });
     } catch (err) {
-      notify('產生 PDF 失敗：' + (err?.message || err), 'error', 5000);
+      notify((mode === 'copy-image' ? '產生排版圖片失敗：' : '產生 PDF 失敗：') + (err?.message || err), 'error', 5000);
     } finally {
       if (stage && stage.parentNode) stage.parentNode.removeChild(stage);
       setPdfExporting(false);
     }
   };
   // 預設一律以電腦版 A4 預覽版面直接匯出 PDF 檔（手機與電腦排版 1:1 一致）
-  const exportToPDF = () => { exportPdfFile(); };
+  const exportToPDF = () => { exportPdfFile('pdf'); };
+  const sharePdfToLine = () => { exportPdfFile('line-pdf'); };
+  const copyNoteImageForLine = () => { exportPdfFile('copy-image'); };
   // 保留瀏覽器原生列印（需要直接印出紙本或保留可選取文字時使用）
   const printNative = () => {
     const prev = document.title;
@@ -6477,17 +6574,61 @@ function App() {
       style: { ...S.modalOverlay, zIndex: 750 },
       onClick: (e) => e.target === e.currentTarget && closePdfReadyModal()
     },
-      h('div', { className: 'modal-card', style: { ...S.modalCard, maxWidth: 360 } },
+      h('div', { className: 'modal-card', style: { ...S.modalCard, maxWidth: 380 } },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 } },
-          h('h3', { style: { ...S.modalTitle, margin: 0 } }, h(Icon, { name: 'printer', size: 17, color: 'var(--accent)' }), 'PDF 已產生'),
+          h('h3', { style: { ...S.modalTitle, margin: 0 } },
+            pdfReadyModal.kind === 'line-pdf'
+              ? [h(Icon, { key: 'ic', name: 'message', size: 17, color: '#06C755' }), 'PDF 已準備好傳送至 LINE']
+              : pdfReadyModal.kind === 'image'
+              ? [h(Icon, { key: 'ic', name: 'image', size: 17, color: '#06C755' }), '排版圖片已產生']
+              : [h(Icon, { key: 'ic', name: 'printer', size: 17, color: 'var(--accent)' }), 'PDF 已產生']
+          ),
           h('button', { className: 'btn-icon', onClick: closePdfReadyModal, title: '關閉' }, h(Icon, { name: 'x', size: 16 }))
         ),
-        h('p', { className: 'tabular', style: { ...S.modalSub, marginBottom: 14, wordBreak: 'break-all' } },
-          `${pdfReadyModal.filename}（共 ${pdfReadyModal.pageCount} 頁）`),
+        h('p', { className: 'tabular', style: { ...S.modalSub, marginBottom: 12, wordBreak: 'break-all' } },
+          pdfReadyModal.pageCount
+            ? `${pdfReadyModal.filename}（共 ${pdfReadyModal.pageCount} 頁）`
+            : pdfReadyModal.filename),
+        pdfReadyModal.kind === 'image' && h('div', {
+          style: { marginBottom: 12, borderRadius: 8, border: '1px solid var(--border)', overflow: 'hidden', maxHeight: 220, overflowY: 'auto', background: '#fff' }
+        }, h('img', { src: pdfReadyModal.url, alt: pdfReadyModal.filename, style: { width: '100%', height: 'auto', display: 'block' } })),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-          (navigator.canShare && navigator.canShare({ files: [pdfReadyModal.file] })) && h('button', {
+          pdfReadyModal.kind === 'line-pdf' && h('a', {
+            href: pdfReadyModal.lineShareUrl,
+            target: '_blank',
+            rel: 'noopener',
             className: 'btn-primary',
-            style: { ...S.primaryBtn, width: '100%', padding: '11px 14px' },
+            style: { ...S.primaryBtn, width: '100%', padding: '11px 14px', background: '#06C755', borderColor: '#06C755', textDecoration: 'none', boxSizing: 'border-box' }
+          }, h(Icon, { name: 'message', size: 15 }), '開啟 LINE 選擇好友／群組傳送'),
+          pdfReadyModal.kind === 'line-pdf' && h('button', {
+            className: 'btn-ghost',
+            style: { ...S.ghostBtn, width: '100%', padding: '10px 14px' },
+            onClick: async () => {
+              try {
+                await navigator.clipboard.writeText(pdfReadyModal.shareText);
+                notify('已複製 PDF 連結！切到 LINE 按 Ctrl+V 即可傳送', 'success', 3800);
+                closePdfReadyModal();
+              } catch {
+                notify('複製失敗，請手動點擊上方開啟 LINE', 'error', 3000);
+              }
+            }
+          }, h(Icon, { name: 'copy', size: 15 }), '複製 PDF 連結（貼到電腦版 LINE）'),
+          pdfReadyModal.kind === 'image' && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined' && h('button', {
+            className: 'btn-primary',
+            style: { ...S.primaryBtn, width: '100%', padding: '11px 14px', background: '#06C755', borderColor: '#06C755' },
+            onClick: async () => {
+              try {
+                await navigator.clipboard.write([new ClipboardItem({ 'image/png': pdfReadyModal.blob })]);
+                notify('已複製排版圖片！切到 LINE 按 Ctrl+V 即可貼上', 'success', 4000);
+                closePdfReadyModal();
+              } catch (err) {
+                notify('複製圖片失敗：' + (err?.message || err), 'error', 3500);
+              }
+            }
+          }, h(Icon, { name: 'copy', size: 15 }), '複製圖片到剪貼簿（貼到 LINE）'),
+          (navigator.canShare && pdfReadyModal.file && navigator.canShare({ files: [pdfReadyModal.file] })) && h('button', {
+            className: pdfReadyModal.kind === 'pdf' || !pdfReadyModal.kind ? 'btn-primary' : 'btn-ghost',
+            style: { ...(pdfReadyModal.kind === 'pdf' || !pdfReadyModal.kind ? S.primaryBtn : S.ghostBtn), width: '100%', padding: '10px 14px' },
             onClick: async () => {
               try {
                 await navigator.share({ files: [pdfReadyModal.file], title: activeNote?.title || '未命名筆記' });
@@ -6496,7 +6637,7 @@ function App() {
                 if (err?.name !== 'AbortError') notify('分享失敗：' + (err?.message || err), 'error', 3500);
               }
             }
-          }, h(Icon, { name: 'upload', size: 15 }), '分享 / 存到檔案 / 傳 LINE'),
+          }, h(Icon, { name: 'upload', size: 15 }), pdfReadyModal.kind === 'image' ? '分享圖片 / 傳 LINE' : '分享 / 存到檔案 / 傳 LINE'),
           h('a', {
             href: pdfReadyModal.url,
             download: pdfReadyModal.filename,
@@ -6504,7 +6645,9 @@ function App() {
             rel: 'noopener',
             className: 'btn-ghost',
             style: { ...S.ghostBtn, width: '100%', padding: '10px 14px', textDecoration: 'none', boxSizing: 'border-box' }
-          }, h(Icon, { name: 'download', size: 15 }), '直接開啟 / 下載 PDF'),
+          }, h(Icon, { name: 'download', size: 15 }), pdfReadyModal.kind === 'image' ? '下載 PNG 圖片' : '直接開啟 / 下載 PDF'),
+          pdfReadyModal.kind === 'line-pdf' && h('div', { style: { fontSize: 11, color: 'var(--text-faint)', textAlign: 'center', marginTop: 2 } },
+            '提醒：擁有此連結的人皆可檢視該份 PDF。'),
           h('button', {
             className: 'btn-ghost',
             style: { ...S.ghostBtn, width: '100%', padding: '9px 14px', color: 'var(--text-muted)' },
@@ -7665,9 +7808,14 @@ function App() {
                     onClick: () => setEditorMenu(m => m === 'export' ? null : 'export'),
                     style: { ...S.ghostBtn, padding: '6px 10px' }
                   }, h(Icon, { name: 'download', size: 14 }), '匯出', h(Icon, { name: 'chevronDown', size: 12 })),
-                  editorMenu === 'export' && h('div', { className: 'dropdown-menu' },
+                  editorMenu === 'export' && h('div', { className: 'dropdown-menu', style: { minWidth: 220 } },
                     h('button', { className: 'dropdown-item', disabled: pdfExporting, onClick: () => { setEditorMenu(null); exportToPDF(); } },
-                      h(Icon, { name: 'download', size: 14, color: 'var(--accent)' }), pdfExporting ? '產生 A4 PDF 中…' : '匯出 PDF（A4 排版）'),
+                      h(Icon, { name: 'download', size: 14, color: 'var(--accent)' }), pdfExporting ? '處理中…' : '匯出 PDF（A4 排版）'),
+                    h('button', { className: 'dropdown-item', disabled: pdfExporting, onClick: () => { setEditorMenu(null); sharePdfToLine(); } },
+                      h(Icon, { name: 'message', size: 14, color: '#06C755' }), '傳送 PDF 連結到 LINE'),
+                    h('button', { className: 'dropdown-item', disabled: pdfExporting, onClick: () => { setEditorMenu(null); copyNoteImageForLine(); } },
+                      h(Icon, { name: 'image', size: 14, color: '#06C755' }), '複製 A4 排版圖片貼 LINE'),
+                    h('div', { className: 'dropdown-sep' }),
                     h('button', { className: 'dropdown-item hide-on-mobile', onClick: () => { printNative(); setTimeout(() => setEditorMenu(null), 0); } },
                       h(Icon, { name: 'printer', size: 14 }), '系統列印（紙本）'),
                     h('button', { className: 'dropdown-item', onClick: () => { setEditorMenu(null); exportToWord(); } },
