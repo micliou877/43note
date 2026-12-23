@@ -518,7 +518,7 @@ const firebaseConfig = {
 };
 // ════════════════════════════════════════════════════════════════
 
-const BUILD_TIME = "2026/12/22 20:09";
+const BUILD_TIME = "2026/12/23 11:27";
 // 照片改存 Storage 之後不用再為了塞進 Firestore 1MB 硬壓畫質，這兩個值調高到接近
 // 螢幕截圖（例如 Snipaste）的清晰度。仍保留基本上限，避免手機超高畫素相機拍出來的
 // 原始檔案（4000px 以上、10MB+）沒必要地佔用儲存空間和上傳時間。
@@ -3048,6 +3048,9 @@ function App() {
   const fmtTouchStartRef   = useRef(null);
   const selBreakRef        = useRef(null);
   const overdueAlertShownRef = useRef(false);
+  const viewRestoreRef       = useRef({ stage: 'idle', uid: null, data: null });
+  const projectsLoadedUidRef = useRef(null);
+  const notesLoadedProjRef   = useRef(null);
   const [canBodyUndo, setCanBodyUndo] = useState(false);
   const [fontColor, setFontColor] = useState(() => localStorage.getItem('noteFontColor') || '#d97706');
   const [highlightColor, setHighlightColor] = useState(() => localStorage.getItem('noteHighlightColor') || '#fef08a');
@@ -3279,18 +3282,23 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!user) { setProjects([]); return; }
+    if (!user) { setProjects([]); projectsLoadedUidRef.current = null; return; }
     const q = query(collection(db, `users/${user.uid}/projects`), orderBy("created", "desc"));
-    return onSnapshot(q, (snap) => setProjects(snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    return onSnapshot(q, (snap) => {
+      projectsLoadedUidRef.current = user.uid;
+      setProjects(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
   }, [user]);
 
   useEffect(() => {
-    if (!user || !activeProject) { setNotes([]); setDbError(""); return; }
-    const q = query(collection(db, `users/${user.uid}/notes`), where("projectId", "==", activeProject.id));
+    if (!user || !activeProject) { setNotes([]); notesLoadedProjRef.current = null; setDbError(""); return; }
+    const projId = activeProject.id;
+    const q = query(collection(db, `users/${user.uid}/notes`), where("projectId", "==", projId));
     return onSnapshot(q, (snap) => {
       setDbError(""); 
       const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       try { list.sort((a, b) => getSafeTime(b.updated) - getSafeTime(a.updated)); } catch (err) {}
+      notesLoadedProjRef.current = projId;
       setNotes(list);
       const curActive = activeNoteRef.current;
       if (curActive && Date.now() - lastLocalEdit.current > 1500) {
@@ -3301,6 +3309,114 @@ function App() {
       setDbError("筆記讀取被阻擋：" + err.message);
     });
   }, [user, activeProject]);
+
+  // 重新整理後還原上次檢視的頁面（專案／筆記／分頁／所有任務／日曆／垃圾桶），任務提醒框照常彈出
+  useEffect(() => {
+    if (!user?.uid) {
+      viewRestoreRef.current = { stage: 'idle', uid: null, data: null };
+      return;
+    }
+    if (viewRestoreRef.current.uid === user.uid && viewRestoreRef.current.stage !== 'idle') return;
+    const key = `43note_lastView_${user.uid}`;
+    let saved = null;
+    try {
+      const raw = sessionStorage.getItem(key) || localStorage.getItem(key);
+      if (raw) saved = JSON.parse(raw);
+    } catch {}
+    if (!saved || typeof saved !== 'object') {
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+      return;
+    }
+    if (saved.showTrash) {
+      setShowTrash(true);
+      setShowAllTasks(false);
+      setActiveProject(null);
+      setActiveNote(null);
+      if (saved.mobileView) setMobileView(saved.mobileView);
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+      return;
+    }
+    if (saved.showAllTasks || !saved.projectId) {
+      setShowAllTasks(true);
+      setAllTasksViewMode(saved.allTasksViewMode === 'list' ? 'list' : 'calendar');
+      setShowTrash(false);
+      setActiveProject(null);
+      setActiveNote(null);
+      if (saved.mobileView) setMobileView(saved.mobileView);
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+      return;
+    }
+    setShowAllTasks(false);
+    setShowTrash(false);
+    setTab(['notes', 'tasks', 'calendar'].includes(saved.tab) ? saved.tab : 'notes');
+    viewRestoreRef.current = { stage: 'wait_project', uid: user.uid, data: saved };
+  }, [user?.uid]);
+
+  useEffect(() => {
+    const st = viewRestoreRef.current;
+    if (!user?.uid || st.uid !== user.uid || st.stage !== 'wait_project') return;
+    if (projectsLoadedUidRef.current !== user.uid) return;
+    const saved = st.data;
+    const proj = projects.find(p => p.id === saved.projectId && !p.deleted);
+    if (!proj) {
+      setShowAllTasks(true);
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+      return;
+    }
+    setActiveProject(proj);
+    setShowAllTasks(false);
+    setShowTrash(false);
+    const nextTab = ['notes', 'tasks', 'calendar'].includes(saved.tab) ? saved.tab : 'notes';
+    setTab(nextTab);
+    if (saved.noteId && nextTab === 'notes') {
+      viewRestoreRef.current = { stage: 'wait_note', uid: user.uid, data: saved };
+    } else {
+      if (saved.mobileView) setMobileView(saved.mobileView);
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+    }
+  }, [projects, user?.uid]);
+
+  useEffect(() => {
+    const st = viewRestoreRef.current;
+    if (!user?.uid || st.uid !== user.uid || st.stage !== 'wait_note') return;
+    const saved = st.data;
+    if (!activeProject || activeProject.id !== saved.projectId) return;
+    if (notesLoadedProjRef.current !== activeProject.id) return;
+    const hit = notes.find(n => n.id === saved.noteId && !n.deleted) || crossTaggedNotes.find(n => n.id === saved.noteId && !n.deleted);
+    if (hit) {
+      setActiveNote(hit);
+      setMobileView(saved.mobileView || 'editor');
+      viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+      return;
+    }
+    // 跨專案標記或尚未載入清單時的保底單筆讀取
+    viewRestoreRef.current = { stage: 'done', uid: user.uid, data: null };
+    getDoc(doc(db, `users/${user.uid}/notes/${saved.noteId}`)).then(snap => {
+      if (snap.exists() && !snap.data().deleted && activeProject?.id === saved.projectId) {
+        setActiveNote({ id: snap.id, ...snap.data() });
+        setMobileView(saved.mobileView || 'editor');
+      } else if (saved.mobileView === 'editor') {
+        setMobileView('list');
+      }
+    }).catch(() => {});
+  }, [notes, crossTaggedNotes, activeProject?.id, user?.uid]);
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    if (viewRestoreRef.current.uid !== user.uid || viewRestoreRef.current.stage !== 'done') return;
+    const key = `43note_lastView_${user.uid}`;
+    const payload = JSON.stringify({
+      projectId: activeProject?.id || null,
+      noteId: activeNote?.id || null,
+      tab,
+      showAllTasks,
+      allTasksViewMode,
+      showTrash,
+      mobileView,
+    });
+    try { sessionStorage.setItem(key, payload); } catch {}
+    try { localStorage.setItem(key, payload); } catch {}
+  }, [user?.uid, activeProject?.id, activeNote?.id, tab, showAllTasks, allTasksViewMode, showTrash, mobileView]);
 
   useEffect(() => {
     if (!user || !activeProject) { setCrossTaggedNotes([]); return; }

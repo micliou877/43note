@@ -1,4 +1,4 @@
-const CACHE = '43note-v27';
+const CACHE = '43note-v28';
 
 // App shell + 版本固定的 Firebase SDK（預快取，保證離線可啟動）
 const PRECACHE = [
